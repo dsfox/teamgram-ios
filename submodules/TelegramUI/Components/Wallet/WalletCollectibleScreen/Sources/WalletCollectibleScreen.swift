@@ -100,7 +100,7 @@ private func walletCollectibleFragmentUrl(collectible: WalletContext.Collectible
     guard let encodedValue = value.addingPercentEncoding(withAllowedCharacters: allowedCharacters) else {
         return nil
     }
-    return "https://fragment.com/\(path)/\(encodedValue)"
+    return "https://ice9.app/\(path)/\(encodedValue)"
 }
 
 private final class WalletCollectibleActionComponent: Component {

@@ -21,7 +21,7 @@ inline constexpr uint32_t kMaxLinkDiagnostics = 20;
 
 /// checkLink: an absolute https: URL without user name or password, an ASCII host of LDH labels, an optional port, at
 /// most kMaxLinkLength UTF-8 bytes as given and characters once non-ASCII after the host is percent-encoded as UTF-8;
-/// openTelegramLink takes only t.me, telegram.me and telegram.dog and their subdomains, openLink every other host.
+/// openTelegramLink takes only i.ice9.app and its subdomains, openLink every other host. // ice9: our link host (#298)
 /// Scheme and host come out lowercase (A–Z only), the rest as given; nullopt when a rule is broken.
 std::optional<std::string> checkLink(LinkMethod method, const String& url);
 
