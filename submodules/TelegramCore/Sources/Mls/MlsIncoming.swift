@@ -108,6 +108,61 @@ func mlsAcceptedEcho(_ updated: StoreMessage, current: Message, mediaBox: MediaB
     return (media, text, attributes, forwardInfo)
 }
 
+/// One's own message, delivered while the answer to sending it was lost (#301).
+///
+/// The server stores a message and answers; when the connection drops before
+/// the answer arrives, this device still holds its copy under a local id, keyed
+/// by the random id it was sent with, and waits. Back online it is handed the
+/// stored message under the server's id by the difference, with
+/// `updateMessageID(id, random_id)` beside it saying which copy that is.
+/// Upstream keeps the pair for one narrow use and adds the arriving message as
+/// a new one, so the local copy stayed "sending" and ten minutes on Postbox
+/// marked it failed - a message the other side had read and answered. For an
+/// encrypted chat it was worse than a duplicate: the arriving copy is
+/// ciphertext its sender cannot read and is hidden, so all that showed was the
+/// red mark.
+///
+/// So the local copy is taken over here, as the answer would have done it: the
+/// arriving message keeps the place, the words, the formatting and the file
+/// this device already has (`mlsAcceptedEcho`), and the local copy goes - which
+/// also takes it out of the queue of messages waiting to be sent.
+func mlsTakingOverSentCopies(_ messages: [StoreMessage], sent: [Int64: Int32], transaction: Transaction, mediaBox: MediaBox) -> [StoreMessage] {
+    guard !sent.isEmpty else {
+        return messages
+    }
+    var result = messages
+    for index in 0 ..< result.count {
+        let message = result[index]
+        guard case let .Id(id) = message.id, id.namespace == Namespaces.Message.Cloud, !message.flags.contains(.Incoming) else {
+            continue
+        }
+        for (randomId, serverId) in sent where serverId == id.id {
+            guard let localId = transaction.messageIdForGloballyUniqueMessageId(peerId: id.peerId, id: randomId),
+                  localId.namespace == Namespaces.Message.Local,
+                  let local = transaction.getMessage(localId),
+                  !local.flags.contains(.Incoming) else {
+                continue
+            }
+            let (media, text, attributes, forwardInfo) = mlsAcceptedEcho(message, current: local, mediaBox: mediaBox)
+            let entities = attributes.first(where: { $0 is TextEntitiesMessageAttribute }) as? TextEntitiesMessageAttribute
+            let (tags, globalTags) = tagsForStoreMessage(
+                incoming: false, attributes: attributes, media: media,
+                textEntities: entities?.entities, isPinned: message.tags.contains(.pinned))
+            transaction.deleteMessages([localId], forEachMedia: nil)
+            result[index] = StoreMessage(
+                id: message.id, customStableId: local.stableId,
+                globallyUniqueId: randomId, groupingKey: message.groupingKey ?? local.groupingKey,
+                threadId: message.threadId, timestamp: message.timestamp, flags: message.flags,
+                tags: tags, globalTags: globalTags, localTags: message.localTags,
+                forwardInfo: forwardInfo, authorId: message.authorId,
+                text: text, attributes: attributes, media: media)
+            Logger.shared.log("Mls", "a sent message whose answer was lost is \(id.id) on the server; the local copy \(localId.id) is taken over")
+            break
+        }
+    }
+    return result
+}
+
 /// The file an edited message keeps. An edit changes the caption, never the
 /// file - so the file this device already opened is the right one. What
 /// arrives, as the answer to one's own edit or as an update, is the blob the

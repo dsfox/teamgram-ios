@@ -77,7 +77,7 @@ extension ReplayContext {
             }
         }
 
-        let _ = transaction.addMessages(mlsKeepingWhatIsReadable(messages, transaction: transaction), location: location) // ice9: as in history
+        let _ = transaction.addMessages(mlsKeepingWhatIsReadable(mlsTakingOverSentCopies(messages, sent: finalState.state.updatedOutgoingUniqueMessageIds, transaction: transaction, mediaBox: mediaBox), transaction: transaction), location: location) // ice9: as in history; a send whose answer was lost takes over its local copy (#301)
         if case .UpperHistoryBlock = location {
             for message in messages {
                 let chatPeerId = message.id.peerId
