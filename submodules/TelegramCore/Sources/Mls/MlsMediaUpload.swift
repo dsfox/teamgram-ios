@@ -318,7 +318,7 @@ func mlsUploadedMediaContent(network: Network, postbox: Postbox, peerId: PeerId,
                 iv: key.aesIv,
                 thumb: thumbnail)
 
-            Logger.shared.log("Mls", "uploaded \(containerSize) encrypted bytes for \(peerId)")
+            Logger.shared.log("Mls", "uploaded \(containerSize) encrypted bytes of \(resourceName) for \(peerId); the message says \(decryptedSize)")
 
             return .single(.content(PendingMessageUploadedContentAndReuploadInfo(
                 content: .media(inputMedia, text),
