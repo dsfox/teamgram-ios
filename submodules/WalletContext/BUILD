@@ -18,3 +18,5 @@ swift_library(
         "//visibility:public",
     ],
 )
+
+# ice9: no wallet tests, they need the Rust wallet engine the stub replaces (#278)
