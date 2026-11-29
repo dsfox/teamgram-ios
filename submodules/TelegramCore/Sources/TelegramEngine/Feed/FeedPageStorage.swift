@@ -30,7 +30,7 @@ func storeFeedMessages(transaction: Transaction, accountPeerId: PeerId, messages
         result.append(FeedPageMessage(id: id, timestamp: storeMessage.timestamp, groupingKey: storeMessage.groupingKey))
     }
     if !addedMessages.isEmpty {
-        let _ = transaction.addMessages(addedMessages, location: .Random)
+        let _ = transaction.addMessages(mlsKeepingWhatIsReadable(addedMessages, transaction: transaction), location: .Random) // ice9: as every stored server copy (#286)
     }
     return result
 }

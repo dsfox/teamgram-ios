@@ -271,7 +271,7 @@ func applyStoredMessageConfirmation(transaction: Transaction, accountPeerId: Pee
     let deletedIds = deleteStoredMessagesAsReceivedDeletion(transaction: transaction, mediaBox: mediaBox, ids: missingIds)
     if !refreshed.isEmpty {
         updatePeers(transaction: transaction, accountPeerId: accountPeerId, peers: confirmation.peers)
-        let _ = transaction.addMessages(refreshed, location: .Random)
+        let _ = transaction.addMessages(mlsKeepingWhatIsReadable(refreshed, transaction: transaction), location: .Random) // ice9: a refreshed copy keeps the text already opened over the server's ciphertext (#286)
     }
 
     if !deletedIds.isEmpty || !refreshed.isEmpty {
