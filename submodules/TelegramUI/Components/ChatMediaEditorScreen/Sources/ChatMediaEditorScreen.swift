@@ -1082,7 +1082,7 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
         self.recipientName = recipientName
         self.getCaptionPanelView = getCaptionPanelView
         self.hasSilentPosting = hasSilentPosting
-        self.hasSchedule = hasSchedule
+        self.hasSchedule = hasSchedule && Offered.scheduledMessages // ice9: scheduling is not offered (#273)
         self.reminder = reminder
         self.presentSchedulePicker = presentSchedulePicker
         self.completion = completion
@@ -1122,7 +1122,7 @@ public final class ChatMediaEditorScreen: ViewController, ChatMediaGalleryContro
         self.recipientName = recipientName
         self.getCaptionPanelView = getCaptionPanelView
         self.hasSilentPosting = hasSilentPosting
-        self.hasSchedule = hasSchedule
+        self.hasSchedule = hasSchedule && Offered.scheduledMessages // ice9: scheduling is not offered (#273)
         self.reminder = reminder
         self.presentSchedulePicker = presentSchedulePicker
         self.completion = completion

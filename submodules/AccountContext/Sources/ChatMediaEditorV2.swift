@@ -129,7 +129,7 @@ public final class ChatMediaGalleryParameters {
         self.isScheduledMessages = isScheduledMessages
         self.hasSendMenu = hasSendMenu
         self.hasSilentPosting = hasSilentPosting
-        self.hasSchedule = hasSchedule
+        self.hasSchedule = hasSchedule && Offered.scheduledMessages // ice9: scheduling is not offered (#273)
         self.hasTimer = hasTimer
         self.hasCoverButton = hasCoverButton
         self.hasLivePhotoButton = hasLivePhotoButton
@@ -184,7 +184,7 @@ public final class ChatCameraScreenParameters {
         self.isEditingMessage = isEditingMessage
         self.mediaGrouping = mediaGrouping
         self.initialCaption = initialCaption
-        self.hasSchedule = hasSchedule
+        self.hasSchedule = hasSchedule && Offered.scheduledMessages // ice9: scheduling is not offered (#273)
         self.sendPaidMessageStars = sendPaidMessageStars
         self.getCaptionPanelView = getCaptionPanelView
         self.presentSchedulePicker = presentSchedulePicker

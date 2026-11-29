@@ -47,7 +47,7 @@ public struct ChatCameraFlowParameters {
         self.isEditingMessage = isEditingMessage
         self.mediaGrouping = mediaGrouping
         self.initialCaption = initialCaption
-        self.hasSchedule = hasSchedule
+        self.hasSchedule = hasSchedule && Offered.scheduledMessages // ice9: scheduling is not offered (#273)
         self.sendPaidMessageStars = sendPaidMessageStars
         self.getCaptionPanelView = getCaptionPanelView
         self.presentSchedulePicker = presentSchedulePicker
