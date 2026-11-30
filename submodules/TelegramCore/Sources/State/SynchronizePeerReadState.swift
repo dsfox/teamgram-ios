@@ -182,7 +182,7 @@ func localReadMarkIsAheadOfServer(localMaxIncomingReadId: MessageId.Id, serverMa
     return (serverCount != 0 || serverMarkedUnread) && localMaxIncomingReadId > serverMaxIncomingReadId
 }
 
-private func validatePeerReadState(network: Network, postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId) -> Signal<Never, PeerReadStateValidationError> {
+private func validatePeerReadState(network: Network, postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, pushedLocalMark: Bool = false) -> Signal<Never, PeerReadStateValidationError> {
     if peerId.namespace == Namespaces.Peer.SecretChat {
         // A secret chat has no Api.InputPeer, so there is no dialog to read an authoritative
         // read state from: every step below fails at inputPeer and asks to retry, forever.
@@ -211,7 +211,7 @@ private func validatePeerReadState(network: Network, postbox: Postbox, stateMana
                         switch currentState {
                         case let .idBased(localMaxIncomingReadId, _, _, _, _):
                             if case let .idBased(updatedMaxIncomingReadId, _, _, updatedCount, updatedMarkedUnread) = readState {
-                                if localReadMarkIsAheadOfServer(localMaxIncomingReadId: localMaxIncomingReadId, serverMaxIncomingReadId: updatedMaxIncomingReadId, serverCount: updatedCount, serverMarkedUnread: updatedMarkedUnread) {
+                                if !pushedLocalMark && localReadMarkIsAheadOfServer(localMaxIncomingReadId: localMaxIncomingReadId, serverMaxIncomingReadId: updatedMaxIncomingReadId, serverCount: updatedCount, serverMarkedUnread: updatedMarkedUnread) { // ice9: once our mark was sent, the server's state is taken (#305)
                                     return .retry
                                 }
                             }
@@ -248,7 +248,8 @@ private func validatePeerReadState(network: Network, postbox: Postbox, stateMana
         })
     }
     
-    return maybeAppliedReadState
+    // ice9: a local mark ahead of the server is a read it never got: send it, then look again (#305)
+    return pushedLocalMark ? maybeAppliedReadState : (maybeAppliedReadState |> `catch` { _ in pushPeerReadState(network: network, postbox: postbox, stateManager: stateManager, peerId: peerId, willValidate: true) |> then(validatePeerReadState(network: network, postbox: postbox, stateManager: stateManager, peerId: peerId, pushedLocalMark: true)) })
 }
 
 private func pushPeerReadState(network: Network, postbox: Postbox, stateManager: AccountStateManager, peerId: PeerId, readState: PeerReadState) -> Signal<PeerReadState, PeerReadStateValidationError> {

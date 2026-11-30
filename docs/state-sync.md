@@ -794,7 +794,8 @@ Each: the rule; why; where enforced; what pins it.
     nothing and is started again. A history fill's confirmation and the reset's `getDialogs` retry a definite answer
     too, by the owner's decision (Open issues). The resolve stages and `resetChannels` (C6) are not retried at all, and
     the read-state validation confirms a read state without validating it when its `messages.getHistory` fails
-    (`dialogTopMessage`, `SynchronizePeerReadState.swift`). Enforced: `retryingDifferenceRequest`,
+    (`dialogTopMessage`, `SynchronizePeerReadState.swift`). A read-state validation whose local mark stays ahead of the server's after
+    sending it once takes the server's state (#305). Enforced: `retryingDifferenceRequest`,
     `consecutiveResetDelay`, `staleRestartDelay`, the confirmation and fill retries. Pinned:
     `testDifferenceTooLongWithDialogsNotModifiedRetriesTheReset`,
     `testResetThatStaysSlowerThanTheRecordBacksOffBeforeEachRestart`, `HistoryFillRequestErrorTests`.
@@ -926,7 +927,12 @@ Requests per scenario, from the code and the harness's `requestNames`. Transacti
   compares the update's pts with the stored pts before `applyStateAdvance` moves it (R3):
   `setNeedsIncomingReadStateSynchronization`, then `managedSynchronizePeerReadStates` (`synchronizePeerReadState`)
   sends `messages.getHistory` (limit 1), then, when that returns a message, `messages.getPeerDialogs`, and applies the
-  answer as a `custom` operation.
+  answer as a `custom` operation. The one slot per chat means this `.Validate` (and the replay's for a
+  `.ResetReadState` behind the local mark) overwrites a `.Push` still waiting there, so a read can be lost before it
+  is sent; validation then finds the local mark ahead while the server counts unread. It sends that mark once
+  (`messages.readHistory`, +1 `getHistory` and `getPeerDialogs`) and takes the server's state if it is still behind;
+  until #305 it asked to be retried, and the manager restarts at once: the pair about forty times a second
+  (`ReadStateAheadOfServerTests`).
 - **Channel gap or unknown channel state in a push:** +1 `getChannelDifference` per channel, in parallel, retried
   without limit while `processBatch` holds the head; then the resolve stages (thread infos not stored yet, for forums,
   monoforums and bots with topics; reply targets, emoji, stories, `getPeerDialogs`), not retried; no gap wait
