@@ -280,7 +280,7 @@ private enum ServerSettingsSection: Int32 {
     case source
 }
 
-private enum ServerSettingsEntry: ItemListNodeEntry, Equatable {
+enum ServerSettingsEntry: ItemListNodeEntry, Equatable {
     case current(PresentationTheme, String)
     case codeInfo(PresentationTheme, String)
     case share(PresentationTheme, String)
@@ -336,19 +336,20 @@ private enum ServerSettingsEntry: ItemListNodeEntry, Equatable {
         return lhs.order < rhs.order
     }
 
-    /// The code line sits under the address, whatever its id.
+    /// The code line sits under the address, whatever its id, and sharing between the address and changing it.
+    /// Every other row is ten apart, so the ones placed in between never take another row's number: at a step of
+    /// two the share rows sorted after the change row, and the list asserts its rows strictly ascending (#309).
     private var order: Int32 {
         if case .codeInfo = self {
-            return 3
+            return 11
         }
-        // Sharing sits between the address and changing it.
         if case .share = self {
-            return 4
+            return 12
         }
         if case .shareInfo = self {
-            return 5
+            return 13
         }
-        return self.stableId * 2
+        return self.stableId * 10
     }
 
     func item(presentationData: ItemListPresentationData, arguments: Any) -> ListViewItem {
