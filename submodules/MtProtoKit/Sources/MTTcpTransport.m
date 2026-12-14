@@ -389,9 +389,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
 
         if (transportContext.currentActualizationPingMessageId != 0)
         {
-            // ice9: a ping left unanswered this many times means the socket is likely
-            // silently dead (common after a long background); drop it and reconnect
-            // instead of resending on the same socket forever (#346)
+            // ice9: this many unanswered resends means a silently dead socket; reconnect (#346)
             transportContext.actualizationPingResendCount += 1;
             if (transportContext.actualizationPingResendCount >= MTTcpTransportActualizationPingMaxResends)
             {
@@ -683,8 +681,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
                         __strong MTTcpTransport *strongSelf = weakSelf;
                         if (strongSelf != nil) {
                             transportContext.currentActualizationPingMessageId = preparedMessage.messageId;
-                            // ice9: drive the resend watchdog from the send site, so an unanswered
-                            // ping escalates to a reconnect even when no data arrives (#346)
+                            // ice9: arm the resend watchdog here, so it fires without incoming data (#346)
                             [strongSelf startActualizationPingResendTimer];
 
                             id<MTTransportDelegate> delegate = strongSelf.delegate;
