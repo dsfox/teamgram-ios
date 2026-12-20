@@ -48,7 +48,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
 @property (nonatomic) bool didSendActualizationPingAfterConnection;
 @property (nonatomic) int64_t currentActualizationPingMessageId;
 @property (nonatomic, strong) MTTimer *actualizationPingResendTimer;
-@property (nonatomic) int actualizationPingResendCount; // ice9: resends on the current unanswered-ping episode (#346)
+@property (nonatomic, strong) NSSet<NSNumber *> *unansweredActualizationPings; // ice9: pings sent since the last pong; a pong to any of them counts (#346, #356)
 
 @property (nonatomic, strong) MTTimer *connectionWatchdogTimer;
 @property (nonatomic, strong) MTTimer *sleepWatchdogTimer;
@@ -389,14 +389,13 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
 
         if (transportContext.currentActualizationPingMessageId != 0)
         {
-            // ice9: this many unanswered resends means a silently dead socket; reconnect (#346)
-            transportContext.actualizationPingResendCount += 1;
-            if (transportContext.actualizationPingResendCount >= MTTcpTransportActualizationPingMaxResends)
+            // ice9: this many pings without one pong means a silently dead socket; reconnect (#346)
+            if (transportContext.unansweredActualizationPings.count >= MTTcpTransportActualizationPingMaxResends)
             {
                 if (MTLogEnabled()) {
-                    MTLog(@"[MTTcpTransport#%" PRIxPTR " actualization ping unanswered after %d resends, resetting connection (#346)]", (intptr_t)self, transportContext.actualizationPingResendCount);
+                    MTLog(@"[MTTcpTransport#%" PRIxPTR " %d actualization pings unanswered, resetting connection (#346)]", (intptr_t)self, (int)transportContext.unansweredActualizationPings.count);
                 }
-                transportContext.actualizationPingResendCount = 0;
+                transportContext.unansweredActualizationPings = nil;
                 [self reset];
                 return;
             }
@@ -432,7 +431,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
 
         transportContext.didSendActualizationPingAfterConnection = false;
         transportContext.currentActualizationPingMessageId = 0;
-        transportContext.actualizationPingResendCount = 0; // ice9: fresh connection, new ping episode (#346)
+        transportContext.unansweredActualizationPings = nil; // ice9: fresh connection, new ping episode (#346)
 
         [self _requestTransactionFromDelegate];
     }];
@@ -455,7 +454,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
 
         transportContext.didSendActualizationPingAfterConnection = false;
         transportContext.currentActualizationPingMessageId = 0;
-        transportContext.actualizationPingResendCount = 0; // ice9: connection gone, episode over (#346)
+        transportContext.unansweredActualizationPings = nil; // ice9: connection gone, episode over (#346)
 
         [self restartSleepWatchdogTimer];
         
@@ -681,6 +680,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
                         __strong MTTcpTransport *strongSelf = weakSelf;
                         if (strongSelf != nil) {
                             transportContext.currentActualizationPingMessageId = preparedMessage.messageId;
+                            transportContext.unansweredActualizationPings = [transportContext.unansweredActualizationPings ?: [NSSet set] setByAddingObject:@(preparedMessage.messageId)]; // ice9: (#356)
                             // ice9: arm the resend watchdog here, so it fires without incoming data (#346)
                             [strongSelf startActualizationPingResendTimer];
 
@@ -799,6 +799,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
     {
         [self stopActualizationPingResendTimer];
         transportContext.currentActualizationPingMessageId = 0;
+        transportContext.unansweredActualizationPings = nil; // ice9: another session, episode over (#356)
         
         id<MTTransportDelegate> delegate = self.delegate;
         if ([delegate respondsToSelector:@selector(transportConnectionContextUpdateStateChanged:isUpdatingConnectionContext:)])
@@ -816,6 +817,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
             [self stopActualizationPingResendTimer];
             
             transportContext.currentActualizationPingMessageId = 0;
+            transportContext.unansweredActualizationPings = nil; // ice9: another session, episode over (#356)
             
             id<MTTransportDelegate> delegate = self.delegate;
             if ([delegate respondsToSelector:@selector(transportConnectionContextUpdateStateChanged:isUpdatingConnectionContext:)])
@@ -831,12 +833,12 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
         MTTcpTransportContext *transportContext = _transportContext;
         [[MTTcpTransport tcpTransportQueue] dispatchOnQueue:^
         {
-            if (transportContext.currentActualizationPingMessageId != 0 && ((MTPongMessage *)incomingMessage.body).messageId == transportContext.currentActualizationPingMessageId)
+            if ([transportContext.unansweredActualizationPings containsObject:@(((MTPongMessage *)incomingMessage.body).messageId)]) // ice9: not only the latest ping (#356)
             {
                 [self stopActualizationPingResendTimer];
 
                 transportContext.currentActualizationPingMessageId = 0;
-                transportContext.actualizationPingResendCount = 0; // ice9: ping answered, episode over (#346)
+                transportContext.unansweredActualizationPings = nil; // ice9: ping answered, episode over (#346)
 
                 id<MTTransportDelegate> delegate = self.delegate;
                 if ([delegate respondsToSelector:@selector(transportConnectionContextUpdateStateChanged:isUpdatingConnectionContext:)])
@@ -855,7 +857,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
         {
             [self stopActualizationPingResendTimer];
             transportContext.currentActualizationPingMessageId = 0;
-            transportContext.actualizationPingResendCount = 0; // ice9: ping delivery failed, episode over (#346)
+            transportContext.unansweredActualizationPings = nil; // ice9: ping delivery failed, episode over (#346)
 
             id<MTTransportDelegate> delegate = self.delegate;
             if ([delegate respondsToSelector:@selector(transportConnectionContextUpdateStateChanged:isUpdatingConnectionContext:)])
