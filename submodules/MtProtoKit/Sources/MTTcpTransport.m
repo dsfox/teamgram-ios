@@ -658,6 +658,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
         if (!transportContext.didSendActualizationPingAfterConnection)
         {
             transportContext.didSendActualizationPingAfterConnection = true;
+            bool pingsAgain = transportContext.unansweredActualizationPings != nil; // ice9: (#356)
             
             int64_t randomId = 0;
             arc4random_buf(&randomId, 8);
@@ -678,7 +679,7 @@ static const int MTTcpTransportActualizationPingMaxResends = 7;
                     if (preparedMessage != nil)
                     {
                         __strong MTTcpTransport *strongSelf = weakSelf;
-                        if (strongSelf != nil) {
+                        if (strongSelf != nil && !(pingsAgain && transportContext.unansweredActualizationPings == nil)) { // ice9: an earlier ping was answered meanwhile (#356)
                             transportContext.currentActualizationPingMessageId = preparedMessage.messageId;
                             transportContext.unansweredActualizationPings = [transportContext.unansweredActualizationPings ?: [NSSet set] setByAddingObject:@(preparedMessage.messageId)]; // ice9: (#356)
                             // ice9: arm the resend watchdog here, so it fires without incoming data (#346)

@@ -25,6 +25,8 @@ static const int64_t FirstPingId = 1000;
 @property (atomic) bool updating;
 @property (atomic) int closed;
 @property (atomic) int pingsWhenClosed;
+// How long the pings after the first take to be written.
+@property (atomic) NSTimeInterval laterPingsTake;
 // Called with each ping's message id, on the transport's queue.
 @property (nonatomic, copy) void (^onPing)(MTTransport *transport, int64_t messageId);
 
@@ -38,7 +40,14 @@ static const int64_t FirstPingId = 1000;
         int64_t messageId = FirstPingId + self.pings;
         self.pings += 1;
         MTPreparedMessage *prepared = [[MTPreparedMessage alloc] initWithData:ping.data messageId:messageId seqNo:0 salt:0 requiresConfirmation:false hasHighPriority:false];
-        transaction.completion(@{}, @{ping.internalId: prepared}, @{});
+        dispatch_block_t written = ^{
+            transaction.completion(@{}, @{ping.internalId: prepared}, @{});
+        };
+        if (messageId != FirstPingId && self.laterPingsTake != 0.0) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(self.laterPingsTake * NSEC_PER_SEC)), dispatch_get_main_queue(), written);
+        } else {
+            written();
+        }
         if (self.onPing != nil) {
             self.onPing(transport, messageId);
         }
@@ -114,6 +123,26 @@ static const int64_t FirstPingId = 1000;
     // Past the point where seven unanswered pings would have dropped it.
     XCTAssertFalse(MTTestWaitUntil(20.0, ^bool { return _delegate.closed != 0 || _delegate.updating; }), @"a connection that answers was dropped");
     XCTAssertEqual(_delegate.pings, 2, @"an answered connection is not pinged again");
+}
+
+// The second ping goes at 3 s and is written at 6 s; the pong to the first
+// comes between the two.
+- (void)testAPingWrittenAfterThePongDoesNotStartTheWaitAgain {
+    _delegate.laterPingsTake = 3.0;
+    __weak MTActualizationPingTests *weakSelf = self;
+    _delegate.onPing = ^(MTTransport *transport, int64_t messageId) {
+        if (messageId == FirstPingId) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf pong:messageId to:transport];
+            });
+        }
+    };
+    [_transport setDelegateNeedsTransaction];
+
+    XCTAssertTrue(MTTestWaitUntil(5.0, ^bool { return _delegate.updating; }), @"the ping never went");
+    XCTAssertTrue(MTTestWaitUntil(8.0, ^bool { return !_delegate.updating; }), @"the pong was not counted");
+    XCTAssertEqual(_delegate.pings, 2, @"the second ping was not on its way when the pong came");
+    XCTAssertFalse(MTTestWaitUntil(6.0, ^bool { return _delegate.updating; }), @"an answered connection says it is updating again");
 }
 
 - (void)testAConnectionThatNeverAnswersIsDropped {
