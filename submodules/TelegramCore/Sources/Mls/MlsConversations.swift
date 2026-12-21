@@ -971,7 +971,8 @@ func joinPendingWelcomes(postbox: Postbox, network: Network, accountPeerId: Peer
             var spent: [Int64] = []
             // Keyed by the chat the invitation names, not by whoever sent it.
             var peers: [PeerId: Data] = [:]
-            _ = runtime.withState { identity in
+            let landed = Promise<Bool>()
+            _ = runtime.withState(landed: landed) { identity in
                 for welcome in result.welcomes {
                     do {
                         let group = try MlsGroup.join(identity: identity, welcome: welcome.welcome.makeData())
@@ -1012,10 +1013,19 @@ func joinPendingWelcomes(postbox: Postbox, network: Network, accountPeerId: Peer
             }
 
             if !spent.isEmpty {
-                // Forgotten without ceremony: nothing here can use them.
-                let _ = (network.request(Api.functions.mls.confirmWelcomes(ids: spent))
-                |> `catch` { _ -> Signal<Api.mls.Ok, NoError> in
-                    return .complete()
+                // Forgotten without ceremony: nothing here can use them. Once
+                // the state is saved, because one joined a round ago reads as
+                // spent, and until then is the only way back in (#361).
+                let _ = (landed.get()
+                |> take(1)
+                |> mapToSignal { landed -> Signal<Api.mls.Ok, NoError> in
+                    guard landed else {
+                        return .complete()
+                    }
+                    return network.request(Api.functions.mls.confirmWelcomes(ids: spent))
+                    |> `catch` { _ -> Signal<Api.mls.Ok, NoError> in
+                        return .complete()
+                    }
                 }).start()
             }
 
@@ -1038,12 +1048,18 @@ func joinPendingWelcomes(postbox: Postbox, network: Network, accountPeerId: Peer
             // the transaction adopt() queued - an empty transaction runs after
             // it. A confirmed welcome is gone from the server, so a join that
             // was confirmed and then lost with the extension's process could
-            // never be made again (#219).
-            return MlsStateWriter.instance(accountPeerId: accountPeerId).drained()
-            |> mapToSignal { _ -> Signal<Void, NoError> in
-                return postbox.transaction { _ -> Void in }
+            // never be made again (#219). And only if the write was made: one
+            // refused over a newer state leaves the join nowhere (#361).
+            return landed.get()
+            |> take(1)
+            |> mapToSignal { landed -> Signal<Bool, NoError> in
+                return postbox.transaction { _ -> Bool in landed }
             }
-            |> mapToSignal { _ -> Signal<[PeerId], NoError> in
+            |> mapToSignal { landed -> Signal<[PeerId], NoError> in
+                guard landed else {
+                    Logger.shared.log("Mls", "\(opened.count) welcome(s) not confirmed: the state was not saved")
+                    return .single(joined)
+                }
                 return network.request(Api.functions.mls.confirmWelcomes(ids: opened))
                 |> map { _ -> [PeerId] in joined }
                 |> `catch` { _ -> Signal<[PeerId], NoError> in
@@ -1102,7 +1118,8 @@ private func applyPendingCommits(postbox: Postbox, network: Network, accountPeer
 
             var applied: [Int64] = []
             var moved: [Data] = []
-            _ = runtime.withState { identity in
+            let landed = Promise<Bool>()
+            _ = runtime.withState(landed: landed) { identity in
                 for waiting in result.commits {
                     let groupId = waiting.groupId.makeData()
                     guard let group = try? MlsGroup.load(identity: identity, id: groupId) else {
@@ -1143,18 +1160,27 @@ private func applyPendingCommits(postbox: Postbox, network: Network, accountPeer
             // confirmed and then lost leaves this device an epoch behind, where
             // nothing new opens - which surfaces much later as a conversation
             // that went quiet for one person, and looks like anything but a
-            // lost commit. The saving is done by withState, on the way out.
+            // lost commit. withState hands the state to be saved on the way
+            // out; whether it was is waited for here (#361).
             guard !applied.isEmpty else {
                 return .single([])
             }
 
-            return network.request(Api.functions.mls.confirmCommits(ids: applied))
-            |> map { _ -> [Data] in moved }
-            |> `catch` { _ -> Signal<[Data], NoError> in
-                // Unconfirmed means they arrive again, which is harmless: one
-                // already applied is behind this device's epoch and is dropped
-                // on sight.
-                return .single(moved)
+            return landed.get()
+            |> take(1)
+            |> mapToSignal { landed -> Signal<[Data], NoError> in
+                guard landed else {
+                    Logger.shared.log("Mls", "\(applied.count) commit(s) not confirmed: the state was not saved")
+                    return .single(moved)
+                }
+                return network.request(Api.functions.mls.confirmCommits(ids: applied))
+                |> map { _ -> [Data] in moved }
+                |> `catch` { _ -> Signal<[Data], NoError> in
+                    // Unconfirmed means they arrive again, which is harmless: one
+                    // already applied is behind this device's epoch and is dropped
+                    // on sight.
+                    return .single(moved)
+                }
             }
         }).start(next: { moved in
             subscriber.putNext(moved)

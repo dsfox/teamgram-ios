@@ -148,9 +148,17 @@ final class MlsStateWriter {
     /// instead and put in place of the one held, and what the caller did with
     /// the old one is kept only where it already landed: a message it opened
     /// is text in the database by now.
-    func write(postbox: Postbox, state: Data, from identity: MlsIdentity, accountPeerId: PeerId) {
+    ///
+    /// `landed` is told whether these very bytes were saved, once that is
+    /// known. Every way out below that saves nothing answers no: a queue that
+    /// has run dry says only that the writes were tried (#361).
+    func write(postbox: Postbox, state: Data, from identity: MlsIdentity, accountPeerId: PeerId, landed: Promise<Bool>? = nil) {
         let number = self.handIn()
         self.queue.async {
+            var saved = false
+            defer {
+                landed?.set(.single(saved))
+            }
             guard MlsIdentityRegistry.shared.existing(for: accountPeerId) === identity else {
                 Logger.shared.log("Mls", "not writing state exported from a device since replaced")
                 return
@@ -158,7 +166,6 @@ final class MlsStateWriter {
             let next = self.generation + 1
             let done = DispatchSemaphore(value: 0)
             var behind: MlsDeviceState?
-            var saved = false
             let _ = (postbox.transaction { transaction -> Void in
                 if let stored = MlsDeviceState.load(transaction: transaction), stored.generation >= next {
                     behind = stored
