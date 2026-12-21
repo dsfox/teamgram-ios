@@ -151,7 +151,9 @@ final class MlsStateWriter {
     ///
     /// `landed` is told whether these very bytes were saved, once that is
     /// known. Every way out below that saves nothing answers no: a queue that
-    /// has run dry says only that the writes were tried (#361).
+    /// has run dry says only that the writes were tried (#361). One it cannot
+    /// see: a COMMIT that SQLite refuses (a full disk) is only logged by
+    /// Postbox in the app, and the transaction still completes.
     func write(postbox: Postbox, state: Data, from identity: MlsIdentity, accountPeerId: PeerId, landed: Promise<Bool>? = nil) {
         let number = self.handIn()
         self.queue.async {
