@@ -46,6 +46,7 @@ swift_library(
     ]),
     deps = [
         ":TelegramCore",
+        "//submodules/MlsCore:MlsCore",
         "//submodules/SSignalKit/SwiftSignalKit:SwiftSignalKit",
         "//submodules/TelegramApi:TelegramApi",
         "//submodules/Utils/RangeSet:RangeSet",
