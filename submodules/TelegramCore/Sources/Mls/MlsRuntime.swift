@@ -612,10 +612,15 @@ public final class MlsRuntime {
     /// Returns nothing when this device has no state yet, which is a client
     /// that has not finished starting rather than an error: the collectors run
     /// on a rhythm and the next round finds it.
-    public func withState<T>(_ body: (MlsIdentity) throws -> T) -> T? {
+    ///
+    /// `landed` is told whether the change reached the disk. Whoever tells the
+    /// server to forget something waits for it: the write happens after this
+    /// returns, and may be refused (#361).
+    public func withState<T>(landed: Promise<Bool>? = nil, _ body: (MlsIdentity) throws -> T) -> T? {
         self.queue.lock()
         defer { self.queue.unlock() }
         guard let identity = self.identity else {
+            landed?.set(.single(false))
             return nil
         }
         let result: T
@@ -623,13 +628,16 @@ public final class MlsRuntime {
             result = try body(identity)
         } catch {
             Logger.shared.log("Mls", "a change to the state did not happen: \(error)")
+            landed?.set(.single(false))
             return nil
         }
         // Written back here rather than by the caller, because a caller that
         // forgets is a ratchet that moved in memory and not on disk - and what
         // is lost then is the ability to read.
         if let state = try? identity.export() {
-            MlsStateWriter.instance(accountPeerId: self.accountPeerId).write(postbox: self.postbox, state: state, from: identity, accountPeerId: self.accountPeerId)
+            MlsStateWriter.instance(accountPeerId: self.accountPeerId).write(postbox: self.postbox, state: state, from: identity, accountPeerId: self.accountPeerId, landed: landed)
+        } else {
+            landed?.set(.single(false))
         }
         return result
     }
