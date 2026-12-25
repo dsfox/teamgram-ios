@@ -182,14 +182,19 @@ final class MlsStateWriter {
             defer {
                 landed?.set(.single(onDisk))
             }
-            guard MlsIdentityRegistry.shared.existing(for: accountPeerId) === identity else {
-                Logger.shared.log("Mls", "not writing state exported from a device since replaced")
-                return
-            }
-            let next = self.generation + 1
             let done = DispatchSemaphore(value: 0)
+            var replaced = false
             var behind: MlsDeviceState?
             let _ = (postbox.transaction { transaction -> Void in
+                // Both asked in here: a send may save, or take the device from
+                // the disk, while this waits for the database. Counted before
+                // that, its save read as another process's, and this one as not
+                // saved with a later state that holds it on the disk (#374).
+                guard MlsIdentityRegistry.shared.existing(for: accountPeerId) === identity else {
+                    replaced = true
+                    return
+                }
+                let next = self.generation + 1
                 if let stored = MlsDeviceState.load(transaction: transaction), stored.generation >= next {
                     behind = stored
                     return
@@ -209,8 +214,10 @@ final class MlsStateWriter {
             // write put the old device over the one the extension had joined a
             // conversation in. The app then sent in the clear and could not read
             // the other side again (#219).
-            MlsStateWriter.waitFor(done, what: "state write at generation \(next)")
-            if let stored = behind {
+            MlsStateWriter.waitFor(done, what: "state write")
+            if replaced {
+                Logger.shared.log("Mls", "not writing state exported from a device since replaced")
+            } else if let stored = behind {
                 Logger.shared.log("Mls", "not writing state held at generation \(self.generation) over generation \(stored.generation)")
                 // And the conversations with it. The device just taken may be
                 // in a conversation the one held was not - the extension joins

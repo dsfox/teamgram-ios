@@ -407,6 +407,62 @@ final class MlsConfirmationTests: StateSyncTestCase {
         XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
     }
 
+    /// Hands a state in while a transaction holds the disk, lets that transaction do `meanwhile`, and answers what
+    /// the hand-in was told.
+    private func handedInWhile(_ meanwhile: @escaping (Transaction, MlsIdentity) -> Void) throws -> Bool? {
+        let runtime = MlsRuntime.instance(postbox: self.fixture.postbox, accountPeerId: self.account)
+        let identity = try XCTUnwrap(runtime.withState { $0 })
+        let settled = self.expectation(description: "the state before is written")
+        let _ = MlsStateWriter.instance(accountPeerId: self.account).drained().start(completed: { settled.fulfill() })
+        self.wait(for: [settled], timeout: 10.0)
+
+        let entered = self.expectation(description: "the transaction is open")
+        let go = DispatchSemaphore(value: 0)
+        let _ = (self.fixture.postbox.transaction { transaction -> Void in
+            entered.fulfill()
+            go.wait()
+            meanwhile(transaction, identity)
+        }).start()
+        self.wait(for: [entered], timeout: 10.0)
+
+        let landed = Promise<Bool>()
+        let _ = runtime.withState(landed: landed) { _ in }
+        // Long enough for the writer to be at the door of the database.
+        Thread.sleep(forTimeInterval: 0.5)
+        go.signal()
+
+        let answered = self.expectation(description: "the hand-in is answered")
+        let answer = Atomic<Bool?>(value: nil)
+        let _ = (landed.get() |> take(1)).start(next: { value in
+            let _ = answer.swap(value)
+            answered.fulfill()
+        })
+        self.wait(for: [answered], timeout: 10.0)
+        return answer.with { $0 }
+    }
+
+    /// A send that saves a later state in between has saved this one with it.
+    func testAStateSavedWithALaterOneIsOnTheDisk() throws {
+        let _ = try self.inAGroupWithACommitWaiting()
+        let landed = try self.handedInWhile { transaction, identity in
+            MlsStateWriter.instance(accountPeerId: self.account).writeNow(
+                transaction: transaction, state: try! identity.export(), from: identity, accountPeerId: self.account, landed: { _ in })
+        }
+        XCTAssertEqual(landed, true, "told it was not saved, with a later state that holds it on the disk")
+    }
+
+    /// A device read back from the disk in between is newer than the state handed in, which must not cover it.
+    func testAStateOfADeviceReplacedMeanwhileIsNotWritten() throws {
+        let (state, _) = try self.inAGroupWithACommitWaiting()
+        let landed = try self.handedInWhile { transaction, _ in
+            MlsDeviceState.save(transaction: transaction, state: state, generation: 50)
+            MlsStateWriter.instance(accountPeerId: self.account).takeIfBehind(transaction: transaction, accountPeerId: self.account)
+        }
+        XCTAssertEqual(landed, false)
+        let stored = self.fixture.transaction { MlsDeviceState.load(transaction: $0) } ?? nil
+        XCTAssertEqual(stored?.generation, 50, "an older device was written over the one on the disk")
+    }
+
     /// This phone in a chat it can send to.
     private func inAChat() throws {
         let _ = try self.inAChatWithADeadDevice()
