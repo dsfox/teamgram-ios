@@ -42,6 +42,7 @@ public final class Transaction {
         assert(!self.disposed)
         self.postbox?.addAfterCommitAction(f)
     }
+    public func afterCommit(of key: ValueBoxKey, _ f: @escaping (Bool) -> Void) { self.afterCommit { [weak postbox = self.postbox] in f(postbox?.hasCommitted(preferencesKey: key) ?? false) } } // ice9: whether the entry reached the disk (#372)
     
     public func keychainEntryForKey(_ key: String) -> Data? {
         assert(self.queue.isCurrent())
