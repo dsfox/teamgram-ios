@@ -22,29 +22,6 @@ extension MlsRuntime {
         }
     }
 
-    /// Goes to the server only once the state it rests on is on the disk, and
-    /// does `otherwise` when that was refused. The server acts on what it is
-    /// asked at once: key packages, a conversation or a change to a group that
-    /// this phone forgot at the next launch, or a message whose key it then
-    /// spends a second time (#374). Android asks `MlsKeyPackages.onDisk()`.
-    ///
-    /// `landed` is told on the queue that writes the state, or on the
-    /// database's, and nothing may wait for either there, so what follows runs
-    /// on a queue of its own: a serial one, see `MlsRuntime.results`.
-    static func onceSaved<T, E>(_ landed: Promise<Bool>, _ ask: Signal<T, E>, otherwise: @escaping () -> Signal<T, E>) -> Signal<T, E> {
-        return landed.get()
-        |> take(1)
-        |> deliverOn(MlsRuntime.afterSaving)
-        |> castError(E.self)
-        |> mapToSignal { landed -> Signal<T, E> in
-            if !landed {
-                Logger.shared.log("Mls", "the state was not saved, so nothing is sent")
-            }
-            return landed ? ask : otherwise()
-        }
-    }
-    private static let afterSaving = Queue(name: "MlsAfterSaving")
-
     /// The content of a message, unless the server would read it beside the
     /// ciphertext (#258). In a chat that encrypts, media goes only as the blob
     /// whose key travels inside the ciphertext. A poll, a dice or a live
