@@ -359,8 +359,10 @@ public enum MlsConversations {
                 //
                 // Through the one writer, like every other change to this
                 // state: a write that goes its own way lands out of order and
-                // takes a spent secret back with it.
-                MlsStateWriter.instance(accountPeerId: accountPeerId).write(postbox: postbox, state: state, from: identity, accountPeerId: accountPeerId)
+                // takes a spent secret back with it. And waited for: handing
+                // it to the writer is not having it (#374).
+                let landed = Promise<Bool>()
+                MlsStateWriter.instance(accountPeerId: accountPeerId).write(postbox: postbox, state: state, from: identity, accountPeerId: accountPeerId, landed: landed)
                 // And only now asked whether this chat is ours to start.
                 //
                 // Nothing decided which conversation a chat's was, so every
@@ -386,7 +388,7 @@ public enum MlsConversations {
                 // new group's membership at all: this is the one commit that is
                 // never posted - accepted above, with nobody to have raced with -
                 // so no commit will ever carry it (#147).
-                return (network.request(Api.functions.mls.claimConversation(
+                return MlsRuntime.onceSaved(landed, network.request(Api.functions.mls.claimConversation(
                             peerId: peerId.dialogId, groupId: Buffer(data: groupId),
                             holds: group.stagedMemberNames().map { Buffer(data: $0) }))
                 |> map(Optional.init)
@@ -441,6 +443,13 @@ public enum MlsConversations {
                         return groupId
                     }
                 }
+                }, otherwise: {
+                    // Not claimed, so nobody waits in it, and the next attempt
+                    // makes another.
+                    let _ = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).withState { identity -> Void in
+                        MlsGroup.forget(identity: identity, id: groupId)
+                    }
+                    return .single(nil)
                 })
             } catch {
                 Logger.shared.log("Mls", "cannot start a conversation with \(peerId): \(error)")
@@ -454,7 +463,7 @@ public enum MlsConversations {
     /// The formatting goes inside rather than beside it. An entity - bold, a
     /// link, a mention - is a pair of offsets into the text, and next to a
     /// ciphertext they point at nothing.
-    static func encrypt(postbox: Postbox, accountPeerId: PeerId, identity: MlsIdentity, group: MlsGroup, text: String, entities: [Api.MessageEntity], forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media?, inside: Api.mls.Content.Inside? = nil, transaction: Transaction? = nil) -> String? {
+    static func encrypt(postbox: Postbox, accountPeerId: PeerId, identity: MlsIdentity, group: MlsGroup, text: String, entities: [Api.MessageEntity], forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media?, inside: Api.mls.Content.Inside? = nil, transaction: Transaction? = nil, landed: Promise<Bool>? = nil) -> String? {
         do {
             let ciphertext = try group.encrypt(identity: identity, plaintext: Api.mls.Content.encode(text: text, entities: entities, forwarded: forwarded, media: media, inside: inside))
             let state = try identity.export()
@@ -466,9 +475,13 @@ public enum MlsConversations {
             // that writes it, in the order the moves happened - opening a
             // transaction here would nest it inside one that may be open.
             if let transaction = transaction {
-                MlsStateWriter.instance(accountPeerId: accountPeerId).writeNow(transaction: transaction, state: state, from: identity, accountPeerId: accountPeerId)
+                MlsStateWriter.instance(accountPeerId: accountPeerId).writeNow(transaction: transaction, state: state, from: identity, accountPeerId: accountPeerId, landed: { saved in
+                    if !saved {
+                        landed?.set(.single(false))
+                    }
+                })
             } else {
-                MlsStateWriter.instance(accountPeerId: accountPeerId).write(postbox: postbox, state: state, from: identity, accountPeerId: accountPeerId)
+                MlsStateWriter.instance(accountPeerId: accountPeerId).write(postbox: postbox, state: state, from: identity, accountPeerId: accountPeerId, landed: landed)
             }
 
             return ciphertextPrefix + ciphertext.base64EncodedString()

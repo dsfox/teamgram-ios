@@ -73,14 +73,35 @@ final class MlsStateWriter {
     /// The one place the blob is saved, inside the caller's transaction, and
     /// only when nothing handed in after it has been saved already. Answers
     /// whether it saved.
-    private func save(transaction: Transaction, state: Data, number: UInt64, generation: Int64) -> Bool {
+    ///
+    /// `landed` is told whether the bytes are on the disk, once the COMMIT has
+    /// been tried: one that SQLite refuses (a full disk) is only logged by
+    /// Postbox, and the transaction completes all the same (#372). What was
+    /// counted on is then counted back, so the next write starts from the disk.
+    /// Counted back to the lower number and never up: several saves of one
+    /// transaction are told in the order they were made. A snapshot older than
+    /// one already on the disk landed with that one, which holds all it held.
+    private func save(transaction: Transaction, state: Data, number: UInt64, generation: Int64, landed: @escaping (Bool) -> Void) -> Bool {
         self.numberLock.lock()
         defer { self.numberLock.unlock() }
         if number < self.newestSaved {
+            transaction.afterCommit(of: PreferencesKeys.mlsDeviceState, landed)
             return false
         }
         MlsDeviceState.save(transaction: transaction, state: state, generation: generation)
+        let before = (number: self.newestSaved, generation: self.generation)
         self.newestSaved = number
+        self.generation = generation
+        transaction.afterCommit(of: PreferencesKeys.mlsDeviceState) { committed in
+            if !committed {
+                Logger.shared.log("Mls", "the state at generation \(generation) did not reach the disk")
+                self.numberLock.lock()
+                self.newestSaved = min(self.newestSaved, before.number)
+                self.generation = min(self.generation, before.generation)
+                self.numberLock.unlock()
+            }
+            landed(committed)
+        }
         return true
     }
 
@@ -117,17 +138,17 @@ final class MlsStateWriter {
 
     /// Writes the state in the transaction the caller holds. See
     /// `takeIfBehind`: the generation on disk is the one counted from, read in
-    /// this same transaction.
-    func writeNow(transaction: Transaction, state: Data, from identity: MlsIdentity, accountPeerId: PeerId) {
+    /// this same transaction. `landed` as in `write`, told before the result of
+    /// the transaction is.
+    func writeNow(transaction: Transaction, state: Data, from identity: MlsIdentity, accountPeerId: PeerId, landed: @escaping (Bool) -> Void) {
         let number = self.handIn()
         guard MlsIdentityRegistry.shared.existing(for: accountPeerId) === identity else {
             Logger.shared.log("Mls", "not writing state exported from a device since replaced")
+            landed(false)
             return
         }
         let next = max(self.generation, MlsDeviceState.load(transaction: transaction)?.generation ?? 0) + 1
-        if self.save(transaction: transaction, state: state, number: number, generation: next) {
-            self.generation = next
-        } else {
+        if !self.save(transaction: transaction, state: state, number: number, generation: next, landed: landed) {
             Logger.shared.log("Mls", "not writing state older than the state already written")
         }
     }
@@ -149,31 +170,36 @@ final class MlsStateWriter {
     /// the old one is kept only where it already landed: a message it opened
     /// is text in the database by now.
     ///
-    /// `landed` is told whether these very bytes were saved, once that is
-    /// known. Every way out below that saves nothing answers no: a queue that
-    /// has run dry says only that the writes were tried (#361). One it cannot
-    /// see: a COMMIT that SQLite refuses (a full disk) is only logged by
-    /// Postbox in the app, and the transaction still completes.
+    /// `landed` is told whether what these bytes hold is on the disk, once that
+    /// is known. Every way out below that saves nothing answers no: a queue
+    /// that has run dry says only that the writes were tried (#361), and a
+    /// transaction that completed says only that its COMMIT was (#372).
     func write(postbox: Postbox, state: Data, from identity: MlsIdentity, accountPeerId: PeerId, landed: Promise<Bool>? = nil) {
         let number = self.handIn()
         self.queue.async {
             var saved = false
+            var onDisk = false
             defer {
-                landed?.set(.single(saved))
+                landed?.set(.single(onDisk))
             }
-            guard MlsIdentityRegistry.shared.existing(for: accountPeerId) === identity else {
-                Logger.shared.log("Mls", "not writing state exported from a device since replaced")
-                return
-            }
-            let next = self.generation + 1
             let done = DispatchSemaphore(value: 0)
+            var replaced = false
             var behind: MlsDeviceState?
             let _ = (postbox.transaction { transaction -> Void in
+                // Both asked in here: a send may save, or take the device from
+                // the disk, while this waits for the database. Counted before
+                // that, its save read as another process's, and this one as not
+                // saved with a later state that holds it on the disk (#374).
+                guard MlsIdentityRegistry.shared.existing(for: accountPeerId) === identity else {
+                    replaced = true
+                    return
+                }
+                let next = self.generation + 1
                 if let stored = MlsDeviceState.load(transaction: transaction), stored.generation >= next {
                     behind = stored
                     return
                 }
-                saved = self.save(transaction: transaction, state: state, number: number, generation: next)
+                saved = self.save(transaction: transaction, state: state, number: number, generation: next, landed: { onDisk = $0 })
             }).start(completed: {
                 done.signal()
             })
@@ -188,8 +214,10 @@ final class MlsStateWriter {
             // write put the old device over the one the extension had joined a
             // conversation in. The app then sent in the clear and could not read
             // the other side again (#219).
-            MlsStateWriter.waitFor(done, what: "state write at generation \(next)")
-            if let stored = behind {
+            MlsStateWriter.waitFor(done, what: "state write")
+            if replaced {
+                Logger.shared.log("Mls", "not writing state exported from a device since replaced")
+            } else if let stored = behind {
                 Logger.shared.log("Mls", "not writing state held at generation \(self.generation) over generation \(stored.generation)")
                 // And the conversations with it. The device just taken may be
                 // in a conversation the one held was not - the extension joins
@@ -199,9 +227,7 @@ final class MlsStateWriter {
                 if self.take(stored, accountPeerId: accountPeerId) {
                     let _ = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).reload().start()
                 }
-            } else if saved {
-                self.generation = next
-            } else {
+            } else if !saved {
                 Logger.shared.log("Mls", "not writing state older than the state already written")
             }
         }

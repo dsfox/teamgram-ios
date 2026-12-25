@@ -209,7 +209,8 @@ private func requestEditMessageInternal(accountPeerId: PeerId, postbox: Postbox,
                     flags |= Int32(1 << 17)
                 }
                 
-                guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).editedText(peer: peer, text: text, entities: &apiEntities, flags: &flags) else { // ice9: an edit stays encrypted, or is refused (#256)
+                let landed = Promise<Bool>() // ice9: whether the key the edit spends reached the disk (#374)
+                guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).editedText(peer: peer, text: text, entities: &apiEntities, flags: &flags, landed: landed) else { // ice9: an edit stays encrypted, or is refused (#256)
                     return .fail(.error(.generic))
                 }
                 let request: Signal<Api.Updates, MTRpcError>
@@ -232,7 +233,7 @@ private func requestEditMessageInternal(accountPeerId: PeerId, postbox: Postbox,
                     request = network.request(Api.functions.messages.editMessage(flags: flags, peer: inputPeer, id: messageId.id, message: outgoingText, media: inputMedia, replyMarkup: nil, entities: apiEntities, scheduleDate: effectiveScheduleTime, scheduleRepeatPeriod: effectiveScheduleRepeatPeriod, quickReplyShortcutId: quickReplyShortcutId, richMessage: apiRichMessage))
                 }
 
-                return request
+                return MlsRuntime.onceSaved(landed, request, otherwise: { .fail(MTRpcError(errorCode: 500, errorDescription: "MLS_STATE_NOT_SAVED")) }) // ice9: nothing goes before its key is saved (#374)
                 |> map { result -> Api.Updates? in
                     return result
                 }

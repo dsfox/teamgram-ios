@@ -37,7 +37,7 @@ private func checkTransactionResult(_ resultCode: Bool, database: Database, oper
             preconditionFailure("SqliteValueBox: \(operation) failed: \(errorMessage)")
         }
     }
-    assert(resultCode)
+    assert(resultCode || operation == "COMMIT") // ice9: whoever has to know asks Transaction.afterCommit(of:) (#372)
 }
 
 private func checkTableKey(_ table: ValueBoxTable, _ key: ValueBoxKey) {
@@ -683,6 +683,7 @@ public final class SqliteValueBox: ValueBox {
         let resultCode = self.database.execute("COMMIT")
         checkTransactionResult(resultCode, database: self.database, operation: "COMMIT")
     }
+    var isOutsideTransaction: Bool { return sqlite3_get_autocommit(self.database.handle) != 0 } // ice9: false after a COMMIT that left its transaction open (#372)
     
     public func checkpoint() {
         precondition(self.queue.isCurrent())

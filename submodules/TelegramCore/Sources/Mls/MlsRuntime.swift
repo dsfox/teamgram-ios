@@ -38,6 +38,29 @@ public final class MlsRuntime {
     /// stayed sealed for good, and the log said nothing at all, because none of
     /// that code was reached.
     private static let results = Queue(name: "MlsRuntimeResults")
+
+    /// Goes to the server only once the state it rests on is on the disk, and
+    /// does `otherwise` when that was refused. The server acts on what it is
+    /// asked at once: key packages, a conversation or a change to a group that
+    /// this phone forgot at the next launch, or a message whose key it then
+    /// spends a second time (#374). Android asks `MlsKeyPackages.onDisk()`.
+    ///
+    /// `landed` is told on the queue that writes the state, or on the
+    /// database's, and nothing may wait for either there, so what follows runs
+    /// on `results`.
+    static func onceSaved<T, E>(_ landed: Promise<Bool>, _ ask: Signal<T, E>, otherwise: @escaping () -> Signal<T, E>) -> Signal<T, E> {
+        return landed.get()
+        |> take(1)
+        |> deliverOn(MlsRuntime.results)
+        |> castError(E.self)
+        |> mapToSignal { landed -> Signal<T, E> in
+            if !landed {
+                Logger.shared.log("Mls", "the state was not saved, so nothing is sent")
+            }
+            return landed ? ask : otherwise()
+        }
+    }
+
     private let postbox: Postbox
     let accountPeerId: PeerId
     /// This process's device, as the registry holds it right now - and nil
@@ -404,8 +427,8 @@ public final class MlsRuntime {
 
     /// What to send instead of this message, or nothing when this conversation
     /// cannot carry it - and then it waits for one (#256), unless the chat does
-    /// not encrypt at all.
-    func encrypt(peerId: PeerId, text: String, entities: [Api.MessageEntity], forwarded: Api.mls.Content.Forwarded? = nil, media: Api.mls.Content.Media? = nil, inside: Api.mls.Content.Inside? = nil, transaction: Transaction? = nil) -> String? {
+    /// not encrypt at all. `landed` as in `outgoingText`.
+    func encrypt(peerId: PeerId, text: String, entities: [Api.MessageEntity], forwarded: Api.mls.Content.Forwarded? = nil, media: Api.mls.Content.Media? = nil, inside: Api.mls.Content.Inside? = nil, transaction: Transaction? = nil, landed: Promise<Bool>? = nil) -> String? {
         // An empty text is nothing to encrypt - unless something else has to
         // travel inside the message anyway: the key to a picture sent without a
         // caption, or the attribution of a forward.
@@ -456,7 +479,7 @@ public final class MlsRuntime {
         // The comparison with the chat that used to be kicked off here, beside
         // the send, runs before it now - in ensureConversation, which is the
         // step ahead of this one on the same path (#158).
-        return MlsConversations.encrypt(postbox: self.postbox, accountPeerId: self.accountPeerId, identity: identity, group: group, text: text, entities: entities, forwarded: forwarded, media: media, inside: inside, transaction: transaction)
+        return MlsConversations.encrypt(postbox: self.postbox, accountPeerId: self.accountPeerId, identity: identity, group: group, text: text, entities: entities, forwarded: forwarded, media: media, inside: inside, transaction: transaction, landed: landed)
     }
 
     /// Whether this process is an app extension - the notification one or the
@@ -614,8 +637,9 @@ public final class MlsRuntime {
     /// on a rhythm and the next round finds it.
     ///
     /// `landed` is told whether the change reached the disk. Whoever tells the
-    /// server to forget something waits for it: the write happens after this
-    /// returns, and may be refused (#361).
+    /// server to forget something, or asks it for anything that rests on the
+    /// change, waits for it: the write happens after this returns, and may be
+    /// refused (#361, #374). See `onceSaved`.
     public func withState<T>(landed: Promise<Bool>? = nil, _ body: (MlsIdentity) throws -> T) -> T? {
         self.queue.lock()
         defer { self.queue.unlock() }
