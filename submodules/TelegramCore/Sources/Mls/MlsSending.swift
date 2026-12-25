@@ -22,6 +22,29 @@ extension MlsRuntime {
         }
     }
 
+    /// Goes to the server only once the state it rests on is on the disk, and
+    /// does `otherwise` when that was refused. The server acts on what it is
+    /// asked at once: key packages, a conversation or a change to a group that
+    /// this phone forgot at the next launch, or a message whose key it then
+    /// spends a second time (#374). Android asks `MlsKeyPackages.onDisk()`.
+    ///
+    /// `landed` is told on the queue that writes the state, or on the
+    /// database's, and nothing may wait for either there, so what follows runs
+    /// on a queue of its own: a serial one, see `MlsRuntime.results`.
+    static func onceSaved<T, E>(_ landed: Promise<Bool>, _ ask: Signal<T, E>, otherwise: @escaping () -> Signal<T, E>) -> Signal<T, E> {
+        return landed.get()
+        |> take(1)
+        |> deliverOn(MlsRuntime.afterSaving)
+        |> castError(E.self)
+        |> mapToSignal { landed -> Signal<T, E> in
+            if !landed {
+                Logger.shared.log("Mls", "the state was not saved, so nothing is sent")
+            }
+            return landed ? ask : otherwise()
+        }
+    }
+    private static let afterSaving = Queue(name: "MlsAfterSaving")
+
     /// The content of a message, unless the server would read it beside the
     /// ciphertext (#258). In a chat that encrypts, media goes only as the blob
     /// whose key travels inside the ciphertext. A poll, a dice or a live
@@ -85,11 +108,16 @@ extension MlsRuntime {
     /// message, whatever the chat - a file whose key is not inside a ciphertext
     /// went up readable (#230).
     ///
+    /// `landed` is told no when the key this spends did not reach the disk, and
+    /// is known when the transaction is over. It starts as yes, which is right
+    /// for a message that spends none, and is never told yes: an album spends
+    /// one for each caption, and one that is lost is enough.
+    ///
     /// Inside the transaction the message is sent in (#230). A caption is text
     /// like any other; `media` is the key to its file, which travels inside the
     /// same ciphertext.
-    func outgoingText(peerId: PeerId, text: String, entities: inout [Api.MessageEntity]?, flags: inout Int32, forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media? = nil, inside: Api.mls.Content.Inside? = nil, transaction: Transaction) -> String? {
-        if let ciphertext = self.encryptedText(peerId: peerId, text: text, entities: &entities, flags: &flags, forwarded: forwarded, media: media, inside: inside, transaction: transaction) {
+    func outgoingText(peerId: PeerId, text: String, entities: inout [Api.MessageEntity]?, flags: inout Int32, forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media? = nil, inside: Api.mls.Content.Inside? = nil, transaction: Transaction, landed: Promise<Bool>) -> String? {
+        if let ciphertext = self.encryptedText(peerId: peerId, text: text, entities: &entities, flags: &flags, forwarded: forwarded, media: media, inside: inside, transaction: transaction, landed: landed) {
             return ciphertext
         }
         if MlsRuntime.inAnExtension || MlsRuntime.encrypts(peer: transaction.getPeer(peerId), peerId: peerId, accountPeerId: self.accountPeerId) {
@@ -103,9 +131,9 @@ extension MlsRuntime {
     /// they need encrypting too - one of them carries the text of the whole
     /// group, and it used to be the one thing in a picture message the server
     /// could read.
-    func outgoingCaption(peerId: PeerId, text: String, entities: inout [Api.MessageEntity]?, forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media?, transaction: Transaction) -> String? {
+    func outgoingCaption(peerId: PeerId, text: String, entities: inout [Api.MessageEntity]?, forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media?, transaction: Transaction, landed: Promise<Bool>) -> String? {
         var flagsWorkedOutAfterwards: Int32 = 0
-        return self.outgoingText(peerId: peerId, text: text, entities: &entities, flags: &flagsWorkedOutAfterwards, forwarded: forwarded, media: media, transaction: transaction)
+        return self.outgoingText(peerId: peerId, text: text, entities: &entities, flags: &flagsWorkedOutAfterwards, forwarded: forwarded, media: media, transaction: transaction, landed: landed)
     }
 
     /// The new text of an edit. Editing used to undo the encryption of a
@@ -113,14 +141,17 @@ extension MlsRuntime {
     /// the clear, and the server ended up holding what it had never been able
     /// to read. Nil in a chat that encrypts and cannot right now: the edit is
     /// refused rather than kept for later the way a new message is (#256).
-    func editedText(peer: Peer, text: String, entities: inout [Api.MessageEntity]?, flags: inout Int32) -> String? {
+    /// `landed` as in `outgoingText`, known once the state writer had its turn.
+    func editedText(peer: Peer, text: String, entities: inout [Api.MessageEntity]?, flags: inout Int32, landed: Promise<Bool>) -> String? {
         // A caption taken away carries nothing to hide.
         if text.isEmpty {
+            landed.set(.single(true))
             return text
         }
-        if let ciphertext = self.encryptedText(peerId: peer.id, text: text, entities: &entities, flags: &flags, forwarded: nil, media: nil, transaction: nil) {
+        if let ciphertext = self.encryptedText(peerId: peer.id, text: text, entities: &entities, flags: &flags, forwarded: nil, media: nil, transaction: nil, landed: landed) {
             return ciphertext
         }
+        landed.set(.single(true))
         return MlsRuntime.encrypts(peer: peer, peerId: peer.id, accountPeerId: self.accountPeerId) ? nil : text
     }
 
@@ -129,8 +160,8 @@ extension MlsRuntime {
     /// what the other side reads back, so the entities are dropped, and with
     /// them bit 3 of `flags`, which says they follow in sendMessage, sendMedia
     /// and editMessage alike.
-    private func encryptedText(peerId: PeerId, text: String, entities: inout [Api.MessageEntity]?, flags: inout Int32, forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media?, inside: Api.mls.Content.Inside? = nil, transaction: Transaction?) -> String? {
-        guard let ciphertext = self.encrypt(peerId: peerId, text: text, entities: entities ?? [], forwarded: forwarded, media: media, inside: inside, transaction: transaction) else {
+    private func encryptedText(peerId: PeerId, text: String, entities: inout [Api.MessageEntity]?, flags: inout Int32, forwarded: Api.mls.Content.Forwarded?, media: Api.mls.Content.Media?, inside: Api.mls.Content.Inside? = nil, transaction: Transaction?, landed: Promise<Bool>) -> String? {
+        guard let ciphertext = self.encrypt(peerId: peerId, text: text, entities: entities ?? [], forwarded: forwarded, media: media, inside: inside, transaction: transaction, landed: landed) else {
             return nil
         }
         entities = nil

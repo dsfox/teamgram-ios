@@ -105,8 +105,10 @@ func managedMlsKeyPackages(postbox: Postbox, network: Network, accountPeerId: Pe
             // but not saved is one this device cannot answer for - somebody
             // would encrypt to a key that no longer exists here, and the
             // conversation would fail to start with no explanation on either
-            // side. withState writes it on the way out, in order.
-            let made: (packages: [Buffer], lastResort: Buffer)? = runtime.withState { identity in
+            // side. withState hands it to the writer on the way out, and the
+            // publishing waits until it is written (#374).
+            let landed = Promise<Bool>()
+            let made: (packages: [Buffer], lastResort: Buffer)? = runtime.withState(landed: landed) { identity in
                 var packages: [Buffer] = []
                 for _ in 0 ..< packagesPerRefill {
                     packages.append(Buffer(data: try identity.keyPackage()))
@@ -121,13 +123,16 @@ func managedMlsKeyPackages(postbox: Postbox, network: Network, accountPeerId: Pe
                 return .single(nil)
             }
 
-            return network.request(Api.functions.mls.publishKeyPackages(
+            return MlsRuntime.onceSaved(landed, network.request(Api.functions.mls.publishKeyPackages(
                 keyPackages: packages, lastResort: lastResort,
                 name: nameOfThisDevice(postbox: postbox, accountPeerId: accountPeerId)))
             |> map(Optional.init)
             |> `catch` { _ -> Signal<Api.mls.PublishResult?, NoError> in
                 return .single(nil)
-            }
+            }, otherwise: {
+                // Made again on the next round.
+                return .single(nil)
+            })
         }).start(next: { result in
             if let result = result {
                 runtime.noteDevices(result.devices)

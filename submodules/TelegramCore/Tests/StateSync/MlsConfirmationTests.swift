@@ -3,17 +3,26 @@ import XCTest
 import SwiftSignalKit
 import Postbox
 import MlsCore
+import sqlcipher
 @testable import TelegramApi
 @testable import TelegramCore
 
 /// The server forgets an invitation or a change to a group once this phone confirms it, so nothing is
-/// confirmed before the state that holds it is on the disk (#361). Real MLS on both sides, the real writer
-/// and Postbox, and a scripted server.
+/// confirmed before the state that holds it is on the disk (#361). Nor is it asked for anything that rests on
+/// that state: it acts at once, and a phone that forgot what it asked for has no way back (#374). A COMMIT that
+/// SQLite refuses is not on the disk either (#372). Real MLS on both sides, the real writer and Postbox, and a
+/// scripted server.
 final class MlsConfirmationTests: StateSyncTestCase {
     private static let getCommits = "mls.getCommits"
     private static let confirmCommits = "mls.confirmCommits"
     private static let getWelcomes = "mls.getWelcomes"
     private static let confirmWelcomes = "mls.confirmWelcomes"
+    private static let publish = "mls.publishKeyPackages"
+    private static let claimConversation = "mls.claimConversation"
+    private static let membersOf = "mls.membersOf"
+    private static let sendCommit = "mls.sendCommit"
+    private static let editMessage = "messages.editMessage"
+    private static let sendMessage = "messages.sendMessage"
     /// How long a confirmation that must not come is waited for.
     private static let silence = 2.0
 
@@ -29,6 +38,8 @@ final class MlsConfirmationTests: StateSyncTestCase {
         self.retainedPostboxAtCloseReason = "MlsRuntime.instance keeps the Postbox of every account it has served"
         self.server.always(MlsConfirmationTests.confirmCommits, { _ in .result(Api.mls.Ok(ok: true)) })
         self.server.always(MlsConfirmationTests.confirmWelcomes, { _ in .result(Api.mls.Ok(ok: true)) })
+        // A server that has never shown a key log, which the phone then does without.
+        self.server.always("mls.getKeyLog", { _ in .error(code: 400, text: "METHOD_INVALID") })
     }
 
     // MARK: - What the phone starts from
@@ -118,6 +129,27 @@ final class MlsConfirmationTests: StateSyncTestCase {
         }
     }
 
+    /// SQLite refuses the state and rolls the transaction back, as it does on a full disk, until the answer is
+    /// called: the COMMIT that follows is refused, and Postbox completes the transaction all the same.
+    private func refuseTheState() -> () -> Void {
+        self.execute("CREATE TRIGGER refuse_state BEFORE INSERT ON t35 WHEN NEW.key = x'000003e9' BEGIN SELECT RAISE(ROLLBACK, 'refused'); END")
+        return {
+            self.execute("DROP TRIGGER refuse_state")
+        }
+    }
+
+    private func execute(_ sql: String) {
+        var handle: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(self.fixture.basePath + "/postbox/db/db_sqlite", &handle), SQLITE_OK)
+        sqlite3_busy_timeout(handle, 5000)
+        XCTAssertEqual(sqlite3_exec(handle, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(handle)))
+        sqlite3_close(handle)
+    }
+
+    private func asked(_ name: String, count: Int = 1) -> Bool {
+        return self.server.waitForRequest(name, count: count, timeout: MlsConfirmationTests.silence)
+    }
+
     private func confirmations(_ name: String) -> Int {
         return self.server.requestNames.filter({ $0 == name }).count
     }
@@ -194,5 +226,229 @@ final class MlsConfirmationTests: StateSyncTestCase {
         self.wait(for: [first, second], timeout: 10.0)
         XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.confirmWelcomes), "never confirmed")
         XCTAssertNotNil(try self.savedEpoch(groupId))
+    }
+
+    func testACommitWhoseSQLiteCommitIsRefusedIsAskedForAgain() throws {
+        let (_, groupId) = try self.inAGroupWithACommitWaiting()
+        let before = try XCTUnwrap(self.savedEpoch(groupId))
+        let allow = self.refuseTheState()
+
+        self.wait(for: [self.start(self.collectCommits())], timeout: 10.0)
+        let early = self.confirmations(MlsConfirmationTests.confirmCommits)
+        allow()
+
+        XCTAssertEqual(early, 0, "confirmed a change that SQLite refused")
+        XCTAssertEqual(try self.savedEpoch(groupId), before)
+        self.wait(for: [self.start(self.collectCommits())], timeout: 10.0)
+        XCTAssertEqual(self.confirmations(MlsConfirmationTests.confirmCommits), 1)
+        XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
+    }
+
+    // MARK: - What the server is asked for (#374)
+
+    /// The server wants more key packages. The first request on every round only asks how many are left.
+    private func wantingKeyPackages() throws {
+        let _ = try self.savedAndLoaded(self.myDevice())
+        self.server.always(MlsConfirmationTests.publish, { _ in
+            .result(Api.mls.PublishResult(added: 0, available: 0, shouldRefill: true, devices: 1))
+        })
+    }
+
+    private func publishing() -> Disposable {
+        return managedMlsKeyPackages(postbox: self.fixture.postbox, network: self.network, accountPeerId: self.account).start()
+    }
+
+    func testKeyPackagesArePublishedOnlyOnceTheyAreOnTheDisk() throws {
+        try self.wantingKeyPackages()
+        let release = self.stopTheDisk()
+        let round = self.publishing()
+        defer { round.dispose() }
+        let early = self.asked(MlsConfirmationTests.publish, count: 2)
+        release()
+
+        XCTAssertFalse(early, "published with the write still waiting for the disk")
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.publish, count: 2), "never published")
+    }
+
+    func testKeyPackagesSQLiteRefusedAreNotPublished() throws {
+        try self.wantingKeyPackages()
+        let allow = self.refuseTheState()
+        let refused = self.publishing()
+        let early = self.asked(MlsConfirmationTests.publish, count: 2)
+        refused.dispose()
+        allow()
+
+        XCTAssertFalse(early, "published key packages that were not saved")
+        let next = self.publishing()
+        defer { next.dispose() }
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.publish, count: 3), "never published")
+    }
+
+    private let other = StateSyncFixture.userPeerId(2)
+
+    /// Somebody this phone has no conversation with, and a device of theirs.
+    private func startingAConversation() throws -> Signal<Void, NoError> {
+        let _ = try self.savedAndLoaded(self.myDevice())
+        let theirs = try self.device("2/1").keyPackage()
+        self.server.always("mls.claimKeyPackages", { _ in .result(Api.mls.KeyPackages(packages: [Buffer(data: theirs)])) })
+        self.server.always(MlsConfirmationTests.claimConversation, { _ in
+            .result(Api.mls.Conversation(peerId: 2, groupId: Buffer(data: Data("somebody else was first".utf8))))
+        })
+        let identity = try XCTUnwrap(MlsIdentityRegistry.shared.existing(for: self.account))
+        return MlsConversations.start(postbox: self.fixture.postbox, accountPeerId: self.account, network: self.network, identity: identity, peerId: self.other)
+        |> map { _ -> Void in }
+    }
+
+    func testAConversationIsClaimedOnlyOnceItIsOnTheDisk() throws {
+        let starting = try self.startingAConversation()
+        let release = self.stopTheDisk()
+        let done = self.start(starting)
+        let early = self.asked(MlsConfirmationTests.claimConversation)
+        release()
+
+        XCTAssertFalse(early, "claimed with the write still waiting for the disk")
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.claimConversation), "never claimed")
+        self.wait(for: [done], timeout: 10.0)
+    }
+
+    func testAConversationSQLiteRefusedIsNotClaimed() throws {
+        let starting = try self.startingAConversation()
+        let allow = self.refuseTheState()
+        self.wait(for: [self.start(starting)], timeout: 10.0)
+        let early = self.confirmations(MlsConfirmationTests.claimConversation)
+        allow()
+
+        XCTAssertEqual(early, 0, "claimed a conversation that was not saved")
+        self.wait(for: [self.start(starting)], timeout: 10.0)
+        XCTAssertEqual(self.confirmations(MlsConfirmationTests.claimConversation), 1)
+    }
+
+    /// This phone in a chat with somebody whose device is gone, so it takes that leaf out. `beforeOffering` is
+    /// called when the server has said so, right before the change is made. Answers with the group.
+    private func inAChatWithADeadDevice(beforeOffering: @escaping () -> Void = {}) throws -> Data {
+        let theirs = try self.device("2/1")
+        let me = try self.myDevice()
+        let group = try MlsGroup.create(identity: theirs)
+        let welcome = try group.addMembers(identity: theirs, keyPackages: [me.keyPackage(), self.device("2/2").keyPackage()]).welcome
+        try group.acceptCommit(identity: theirs)
+        let epoch = Int64(try MlsGroup.join(identity: me, welcome: welcome).epoch)
+        let groupId = try group.id
+        let _ = try self.savedAndLoaded(me)
+        self.fixture.transaction { transaction in
+            MlsConversationIds.remember(transaction: transaction, peerId: self.other, groupId: groupId, learntAt: self.baseDate)
+        }
+        self.server.always(MlsConfirmationTests.membersOf, { _ in
+            beforeOffering()
+            return .result(Api.mls.Members(epoch: epoch, holds: [Api.mls.Leaf(name: Buffer(data: Data("2/1".utf8)), userId: 2, alive: false)], wanting: []))
+        })
+        self.server.always(MlsConfirmationTests.sendCommit, { _ in .result(Api.mls.CommitResult(accepted: true, epoch: epoch + 1)) })
+        return groupId
+    }
+
+    private func comparing() -> Signal<Void, NoError> {
+        return reconcileMembership(postbox: self.fixture.postbox, accountPeerId: self.account, network: self.network, peerId: self.other, listIsFromTheServer: false)
+    }
+
+    func testAGroupChangeIsOfferedOnlyOnceItIsOnTheDisk() throws {
+        let stopped = Atomic<(() -> Void)?>(value: nil)
+        let groupId = try self.inAChatWithADeadDevice(beforeOffering: {
+            // Only now: what comes before reads the conversation from the same disk.
+            if stopped.with({ $0 == nil }) {
+                let _ = stopped.swap(self.stopTheDisk())
+            }
+        })
+        let before = try XCTUnwrap(self.savedEpoch(groupId))
+        let done = self.start(self.comparing())
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.membersOf))
+        let early = self.asked(MlsConfirmationTests.sendCommit)
+        try XCTUnwrap(stopped.with({ $0 }))()
+
+        XCTAssertFalse(early, "offered with the write still waiting for the disk")
+        self.wait(for: [done], timeout: 10.0)
+        XCTAssertEqual(self.confirmations(MlsConfirmationTests.sendCommit), 1)
+        XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
+    }
+
+    func testAGroupChangeSQLiteRefusedIsNotOffered() throws {
+        let groupId = try self.inAChatWithADeadDevice()
+        let before = try XCTUnwrap(self.savedEpoch(groupId))
+        let allow = self.refuseTheState()
+        self.wait(for: [self.start(self.comparing())], timeout: 10.0)
+        let early = self.confirmations(MlsConfirmationTests.sendCommit)
+        allow()
+
+        XCTAssertEqual(early, 0, "offered a change that was not saved")
+        self.wait(for: [self.start(self.comparing())], timeout: 10.0)
+        XCTAssertEqual(self.confirmations(MlsConfirmationTests.sendCommit), 1, "never offered again")
+        XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
+    }
+
+    /// This phone in a chat it can send to.
+    private func inAChat() throws {
+        let _ = try self.inAChatWithADeadDevice()
+        self.seedUserChat(2)
+        self.makeStateManager()
+        let _ = self.fixture.wait(MlsRuntime.instance(postbox: self.fixture.postbox, accountPeerId: self.account).reload())
+        self.server.always(MlsConfirmationTests.editMessage, { _ in .hold })
+        self.server.always(MlsConfirmationTests.sendMessage, { _ in .hold })
+    }
+
+    private func editing() -> Signal<Void, RequestEditMessageError> {
+        self.fixture.storeMessage(peerId: self.other, id: 10, timestamp: self.baseDate, authorId: self.account, text: "before", incoming: false)
+        return requestEditMessage(accountPeerId: self.account, postbox: self.fixture.postbox, network: self.network, stateManager: self.stateManager, transformOutgoingMessageMedia: nil, messageMediaPreuploadManager: MessageMediaPreuploadManager(), mediaReferenceRevalidationContext: MediaReferenceRevalidationContext(), messageId: self.messageId(self.other, 10), text: "after", media: .keep, entities: nil, richText: nil, inlineStickers: [:], webpagePreviewAttribute: nil, disableUrlPreview: false, scheduleInfoAttribute: nil, invertMediaAttribute: nil)
+        |> map { _ -> Void in }
+    }
+
+    func testAnEditGoesOnlyOnceItsKeyIsOnTheDisk() throws {
+        try self.inAChat()
+        let edit = self.editing()
+        // The edit reads the message between the two.
+        let read = self.stopTheDisk()
+        let disposable = edit.start()
+        defer { disposable.dispose() }
+        let release = self.stopTheDisk()
+        read()
+        let early = self.asked(MlsConfirmationTests.editMessage)
+        release()
+
+        XCTAssertFalse(early, "sent with the write still waiting for the disk")
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.editMessage), "never sent")
+    }
+
+    func testAnEditSQLiteRefusedFails() throws {
+        try self.inAChat()
+        let edit = self.editing()
+        let allow = self.refuseTheState()
+        let failed = self.expectation(description: "the edit failed")
+        let disposable = edit.start(error: { _ in
+            failed.fulfill()
+        })
+        defer { disposable.dispose() }
+        let early = self.asked(MlsConfirmationTests.editMessage)
+        allow()
+
+        XCTAssertFalse(early, "sent with a key that was not saved")
+        self.wait(for: [failed], timeout: 10.0)
+        let again = edit.start()
+        defer { again.dispose() }
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.editMessage), "never sent")
+    }
+
+    func testAMessageSQLiteRefusedWaitsAndGoesLater() throws {
+        try self.inAChat()
+        let id = MessageId(peerId: self.other, namespace: Namespaces.Message.Local, id: 1)
+        self.fixture.transaction { transaction in
+            let _ = transaction.addMessages([StoreMessage(id: id, customStableId: nil, globallyUniqueId: 77, groupingKey: nil, threadId: nil, timestamp: self.baseDate, flags: [.Unsent], tags: [], globalTags: [], localTags: [], forwardInfo: nil, authorId: self.account, text: "hello", attributes: [OutgoingMessageInfoAttribute(uniqueId: 77, flags: [], acknowledged: false, correlationId: nil, bubbleUpEmojiOrStickersets: [], partialReference: nil)], media: [])], location: .Random)
+        }
+        let manager = PendingMessageManager(network: self.network, postbox: self.fixture.postbox, accountPeerId: self.account, auxiliaryMethods: StateSyncFixture.makeAuxiliaryMethods(), stateManager: self.stateManager, localInputActivityManager: PeerInputActivityManager(), messageMediaPreuploadManager: MessageMediaPreuploadManager(), revalidationContext: MediaReferenceRevalidationContext())
+        let allow = self.refuseTheState()
+        manager.updatePendingMessageIds([id])
+        let early = self.asked(MlsConfirmationTests.sendMessage)
+        allow()
+
+        XCTAssertFalse(early, "sent with a key that was not saved")
+        MlsRuntime.letWaitingTryAgain()
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.sendMessage), "never sent")
+        withExtendedLifetime(manager) {}
     }
 }

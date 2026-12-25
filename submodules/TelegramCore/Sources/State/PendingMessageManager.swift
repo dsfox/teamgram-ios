@@ -1259,6 +1259,7 @@ public final class PendingMessageManager {
     
     private func sendGroupMessagesContent(network: Network, postbox: Postbox, stateManager: AccountStateManager, accountPeerId: PeerId, group: [(messageId: MessageId, content: PendingMessageUploadedContentAndReuploadInfo)]) -> Signal<Void, NoError> {
         let queue = self.queue
+        let landed = Promise(true) // ice9: whether the keys it spends reached the disk (#374)
         return postbox.transaction { [weak self] transaction -> Signal<Void, NoError> in
             if group.isEmpty {
                 return .complete()
@@ -1491,7 +1492,7 @@ public final class PendingMessageManager {
                                     }
                                     
                                     // ice9: encrypted, and an extension sends nothing in the clear (#230)
-                                    guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).outgoingCaption(peerId: message.id.peerId, text: text, entities: &messageEntities, forwarded: MlsRuntime.forwarded(from: message), media: content.mlsMedia, transaction: transaction) else {
+                                    guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).outgoingCaption(peerId: message.id.peerId, text: text, entities: &messageEntities, forwarded: MlsRuntime.forwarded(from: message), media: content.mlsMedia, transaction: transaction, landed: landed) else {
                                         return MlsRuntime.inAnExtension ? failMessages(postbox: postbox, ids: group.map { $0.0 }) : (self?.waitForConversation(group.map { ($0.0, $0.1) }) ?? .complete())
                                     }
                                     var singleFlags: Int32 = 0
@@ -1690,7 +1691,7 @@ public final class PendingMessageManager {
                 return failMessages(postbox: postbox, ids: group.map { $0.0 })
             }
         }
-        |> switchToLatest
+        |> mapToSignal { [weak self] send in MlsRuntime.onceSaved(landed, send, otherwise: { MlsRuntime.inAnExtension ? failMessages(postbox: postbox, ids: group.map { $0.0 }) : (self?.waitForConversation(group.map { ($0.0, $0.1) }) ?? .complete()) }) } // ice9: nothing goes before its key is saved (#374)
     }
     
     static func sendSecretMessageContent(transaction: Transaction, message: Message, content: PendingMessageUploadedContentAndReuploadInfo) {
@@ -1780,6 +1781,7 @@ public final class PendingMessageManager {
     
     private func sendMessageContent(network: Network, postbox: Postbox, stateManager: AccountStateManager, accountPeerId: PeerId, messageId: MessageId, content: PendingMessageUploadedContentAndReuploadInfo) -> Signal<Void, NoError> {
         let queue = self.queue
+        let landed = Promise(true) // ice9: whether the key it spends reached the disk (#374)
         // ice9: a conversation to encrypt into comes first
         return MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).beforeSending(to: messageId.peerId) {
         return postbox.transaction { [weak self] transaction -> Signal<Void, NoError> in
@@ -1987,7 +1989,7 @@ public final class PendingMessageManager {
                         }
                     
                         // ice9: encrypted, a location or a contact inside; an extension sends nothing in the clear (#230, #267)
-                        guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).outgoingText(peerId: messageId.peerId, text: message.text, entities: &messageEntities, flags: &flags, forwarded: MlsRuntime.forwarded(from: message), inside: MlsRuntime.inside(of: message), transaction: transaction) else {
+                        guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).outgoingText(peerId: messageId.peerId, text: message.text, entities: &messageEntities, flags: &flags, forwarded: MlsRuntime.forwarded(from: message), inside: MlsRuntime.inside(of: message), transaction: transaction, landed: landed) else {
                             return MlsRuntime.inAnExtension ? failMessages(postbox: postbox, ids: [messageId]) : (self?.waitForConversation([(messageId, content)]) ?? .complete())
                         }
                         sendMessageRequest = network.requestWithAdditionalInfo(Api.functions.messages.sendMessage(flags: flags, peer: inputPeer, replyTo: replyTo, message: outgoingText, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: quickReplyShortcut, effect: messageEffectId, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost, richMessage: apiRichMessage), info: .acknowledgement, tag: dependencyTag)
@@ -2069,7 +2071,7 @@ public final class PendingMessageManager {
                         }
                     
                         // ice9: encrypted, and an extension sends nothing in the clear (#230)
-                        guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).outgoingText(peerId: messageId.peerId, text: text, entities: &messageEntities, flags: &flags, forwarded: MlsRuntime.forwarded(from: message), media: content.mlsMedia, transaction: transaction) else {
+                        guard let outgoingText = MlsRuntime.instance(postbox: postbox, accountPeerId: accountPeerId).outgoingText(peerId: messageId.peerId, text: text, entities: &messageEntities, flags: &flags, forwarded: MlsRuntime.forwarded(from: message), media: content.mlsMedia, transaction: transaction, landed: landed) else {
                             return MlsRuntime.inAnExtension ? failMessages(postbox: postbox, ids: [messageId]) : (self?.waitForConversation([(messageId, content)]) ?? .complete())
                         }
                         sendMessageRequest = network.request(Api.functions.messages.sendMedia(flags: flags, peer: inputPeer, replyTo: replyTo, media: inputMedia, message: outgoingText, randomId: uniqueId, replyMarkup: nil, entities: messageEntities, scheduleDate: scheduleTime, scheduleRepeatPeriod: scheduleRepeatPeriod, sendAs: sendAsInputPeer, quickReplyShortcut: quickReplyShortcut, effect: messageEffectId, allowPaidStars: allowPaidStars, suggestedPost: suggestedPost), tag: dependencyTag)
@@ -2281,7 +2283,7 @@ public final class PendingMessageManager {
                     })
                 }
             }
-        } |> switchToLatest
+        } |> mapToSignal { [weak self] send in MlsRuntime.onceSaved(landed, send, otherwise: { MlsRuntime.inAnExtension ? failMessages(postbox: postbox, ids: [messageId]) : (self?.waitForConversation([(messageId, content)]) ?? .complete()) }) } // ice9: nothing goes before its key is saved (#374)
         }
     }
     
