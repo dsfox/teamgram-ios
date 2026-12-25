@@ -13,15 +13,19 @@ import Foundation
 /// connection also reads its own transaction while that is still open, and a
 /// refused COMMIT may leave it open, so that counts as not written.
 ///
-/// The memory needs no correcting: `afterBegin` drops every table's when the
-/// version on the disk is not the one this connection counted up to, and a
-/// refused COMMIT leaves it behind.
+/// The memory is then dropped by the next transaction, whatever version it
+/// finds on the disk. The version alone does not tell: SQLite may lose one write
+/// and commit the rest, the new version among it, and after a refused COMMIT
+/// another process may count up to the same one.
 extension PostboxImpl {
     func hasCommitted(preferencesKey key: ValueBoxKey) -> Bool {
-        guard self.valueBox.isOutsideTransaction else {
-            return false
+        if self.valueBox.isOutsideTransaction {
+            let onDisk = self.valueBox.get(self.preferencesTable.table, key: key).map { PreferencesEntry(data: $0.makeData()) }
+            if onDisk == self.preferencesTable.get(key: key) {
+                return true
+            }
         }
-        let onDisk = self.valueBox.get(self.preferencesTable.table, key: key).map { PreferencesEntry(data: $0.makeData()) }
-        return onDisk == self.preferencesTable.get(key: key)
+        self.forgetWhatWasMeant()
+        return false
     }
 }

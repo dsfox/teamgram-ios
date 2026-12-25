@@ -1734,6 +1734,7 @@ final class PostboxImpl {
     private let ipcNotificationsDisposable = MetaDisposable()
     
     private var transactionStateVersion: Int64 = 0
+    func forgetWhatWasMeant() { self.transactionStateVersion = -1 } // ice9: the next transaction drops every table's memory, as after another process's (#372)
     
     private var viewTracker: ViewTracker!
     private var nextViewId = 0

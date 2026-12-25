@@ -89,6 +89,20 @@ final class CommittedPreferencesTests: XCTestCase {
         XCTAssertEqual(self.read(), "three")
     }
 
+    /// A full disk may also cost one write and not the transaction: the COMMIT goes through, and the version the
+    /// memory is held to with it.
+    func testAWriteRefusedInACommittedTransactionIsToldAndForgotten() {
+        XCTAssertEqual(self.write("one"), [true])
+
+        self.execute("CREATE TRIGGER refuse BEFORE INSERT ON t35 BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        XCTAssertEqual(self.write("two"), [false])
+        XCTAssertEqual(self.read(), "one", "the memory of the table outlived the refused write")
+
+        self.execute("DROP TRIGGER refuse")
+        XCTAssertEqual(self.write("three"), [true])
+        XCTAssertEqual(self.read(), "three")
+    }
+
     func testAnOpenTransactionIsNotTheDisk() {
         self.queue.sync {
             XCTAssertTrue(self.valueBox!.isOutsideTransaction)
