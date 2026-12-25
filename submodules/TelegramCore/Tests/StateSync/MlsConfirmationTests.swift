@@ -383,6 +383,30 @@ final class MlsConfirmationTests: StateSyncTestCase {
         XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
     }
 
+    /// Whoever waits for the comparison gives up before the disk answers. Left staged, a change nobody was offered
+    /// would stop every later one.
+    func testAGroupChangeNobodyWaitsForAnyMoreIsLetGo() throws {
+        let stopped = Atomic<(() -> Void)?>(value: nil)
+        let groupId = try self.inAChatWithADeadDevice(beforeOffering: {
+            if stopped.with({ $0 == nil }) {
+                let _ = stopped.swap(self.stopTheDisk())
+            }
+        })
+        let before = try XCTUnwrap(self.savedEpoch(groupId))
+        let runtime = MlsRuntime.instance(postbox: self.fixture.postbox, accountPeerId: self.account)
+        let round = self.comparing().start()
+        self.fixture.eventually {
+            let staged = runtime.withState { try MlsGroup.load(identity: $0, id: groupId)?.stagedMemberNames() } ?? nil
+            return staged?.contains(Data("2/1".utf8)) == false
+        }
+        round.dispose()
+        try XCTUnwrap(stopped.with({ $0 }))()
+
+        self.wait(for: [self.start(self.comparing())], timeout: 10.0)
+        XCTAssertEqual(self.confirmations(MlsConfirmationTests.sendCommit), 1, "the change left staged stopped the next one")
+        XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
+    }
+
     /// This phone in a chat it can send to.
     private func inAChat() throws {
         let _ = try self.inAChatWithADeadDevice()
