@@ -42,6 +42,7 @@ public final class Transaction {
         assert(!self.disposed)
         self.postbox?.addAfterCommitAction(f)
     }
+    public func afterCommit(of key: ValueBoxKey, _ f: @escaping (Bool) -> Void) { self.afterCommit { [weak postbox = self.postbox] in f(postbox?.hasCommitted(preferencesKey: key) ?? false) } } // ice9: whether the entry reached the disk (#372)
     
     public func keychainEntryForKey(_ key: String) -> Data? {
         assert(self.queue.isCurrent())
@@ -1733,6 +1734,7 @@ final class PostboxImpl {
     private let ipcNotificationsDisposable = MetaDisposable()
     
     private var transactionStateVersion: Int64 = 0
+    func forgetWhatWasMeant() { self.transactionStateVersion = -1 } // ice9: the next transaction drops every table's memory, as after another process's (#372)
     
     private var viewTracker: ViewTracker!
     private var nextViewId = 0

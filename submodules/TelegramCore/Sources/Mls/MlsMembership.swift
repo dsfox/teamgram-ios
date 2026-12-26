@@ -158,8 +158,10 @@ private func offer(
     // Built with the one copy of the state, and written down before it is
     // offered: the commit is staged rather than applied, the answer may never
     // arrive, and the way back is the commit box - which can only help a device
-    // that still holds what it staged. withState does the writing.
-    let built: (commit: Data, welcome: Data?, epoch: Int64)?? = runtime.withState { identity in
+    // that still holds what it staged. withState does the writing, and the
+    // offer below waits for it.
+    let landed = Promise<Bool>()
+    let built: (commit: Data, welcome: Data?, epoch: Int64)?? = runtime.withState(landed: landed) { identity in
         guard let group = try MlsGroup.load(identity: identity, id: groupId) else {
             return nil
         }
@@ -251,7 +253,20 @@ private func offer(
     members.removeAll(where: { $0 == accountPeerId.id._internalGetInt64Value() })
     members.append(accountPeerId.id._internalGetInt64Value())
 
-    return network.request(Api.functions.mls.sendCommit(
+    // Either offered or let go of, whichever comes first, and never both. Left
+    // staged and offered to nobody it would stop every later change to this
+    // group, and no box holds a copy that would say how it ended. The state may
+    // be refused, or whoever waits for the comparison may give up before the
+    // disk answers.
+    let decided = Atomic<Bool>(value: false)
+    let letGo: () -> Void = {
+        if !decided.swap(true) {
+            let _ = runtime.withState { identity -> Void in
+                try MlsGroup.load(identity: identity, id: groupId)?.abandonCommit(identity: identity)
+            }
+        }
+    }
+    let ask = network.request(Api.functions.mls.sendCommit(
         groupId: Buffer(data: groupId),
         epoch: offered.epoch,
         members: members,
@@ -263,6 +278,14 @@ private func offer(
         // one: the commit may well have been taken. It stays staged, and the
         // copy the server left in our own box will say how it ended.
         return .single(nil)
+    }
+
+    return MlsRuntime.onceSaved(landed, deferred { decided.swap(true) ? .complete() : ask }, otherwise: {
+        letGo()
+        return .complete()
+    })
+    |> afterDisposed {
+        Queue.concurrentDefaultQueue().async(letGo)
     }
     |> mapToSignal { result -> Signal<Void, NoError> in
         guard let result = result else {
