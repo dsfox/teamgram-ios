@@ -407,6 +407,73 @@ final class MlsConfirmationTests: StateSyncTestCase {
         XCTAssertEqual(try self.savedEpoch(groupId), before + 1)
     }
 
+    /// The commit in the `index`th change this phone has offered.
+    private func offeredCommit(_ index: Int) throws -> Data {
+        let offers = self.server.requests.filter({ $0.name == MlsConfirmationTests.sendCommit })
+        let reader = BufferReader(Buffer(data: try XCTUnwrap(offers.count > index ? offers[index] : nil).payload))
+        let _ = reader.readInt32()
+        let _ = parseBytes(reader)
+        let _ = reader.readInt64()
+        let _ = reader.readInt32()
+        for _ in 0 ..< (try XCTUnwrap(reader.readInt32())) {
+            let _ = reader.readInt64()
+        }
+        return try XCTUnwrap(parseBytes(reader)).makeData()
+    }
+
+    private func deadNow(_ leaf: String, epoch: Int64) {
+        self.server.always(MlsConfirmationTests.membersOf, { _ in
+            .result(Api.mls.Members(epoch: epoch, holds: [Api.mls.Leaf(name: Buffer(data: Data(leaf.utf8)), userId: 2, alive: false)], wanting: []))
+        })
+    }
+
+    /// Two changes to one group on their way: the first was taken and its copy came from the box before its answer
+    /// did, the second was made on top of it and waits for its own. Answers with the group and its epoch now.
+    private func withASecondChangeOfferedBeforeTheFirstIsAnswered() throws -> (groupId: Data, epoch: UInt64) {
+        let groupId = try self.inAChatWithADeadDevice()
+        let before = try XCTUnwrap(self.savedEpoch(groupId))
+        self.server.always(MlsConfirmationTests.sendCommit, { _ in .hold })
+        let _ = self.comparing().start()
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.sendCommit))
+        let first = try self.offeredCommit(0)
+
+        self.server.always(MlsConfirmationTests.getCommits, { _ in
+            .result(Api.mls.Commits(commits: [Api.mls.Commit(
+                id: 31, fromId: self.account.id._internalGetInt64Value(), groupId: Buffer(data: groupId), epoch: Int64(before), commit: Buffer(data: first))]))
+        })
+        self.wait(for: [self.start(self.collectCommits())], timeout: 10.0)
+        XCTAssertEqual(try self.savedEpoch(groupId), before + 1, "the copy from the box was not applied")
+
+        self.deadNow("2/2", epoch: Int64(before) + 1)
+        let _ = self.comparing().start()
+        XCTAssertTrue(self.server.waitForRequest(MlsConfirmationTests.sendCommit, count: 2))
+        return (groupId, before + 1)
+    }
+
+    /// The answer to one change is about that change only (#382).
+    func testARefusalOfOneChangeLeavesTheNextOneAlone() throws {
+        let (groupId, epoch) = try self.withASecondChangeOfferedBeforeTheFirstIsAnswered()
+        XCTAssertTrue(self.server.release(MlsConfirmationTests.sendCommit, with: .result(Api.mls.CommitResult(accepted: false, epoch: Int64(epoch)))))
+        XCTAssertFalse(self.asked(MlsConfirmationTests.sendCommit, count: 3), "the change already offered was let go of and another made in its place")
+
+        XCTAssertTrue(self.server.release(MlsConfirmationTests.sendCommit, with: .result(Api.mls.CommitResult(accepted: true, epoch: Int64(epoch) + 1))))
+        self.fixture.eventually {
+            (try? self.savedEpoch(groupId)) == epoch + 1
+        }
+    }
+
+    func testAnAcceptedChangeDoesNotApplyTheNextOne() throws {
+        let (groupId, epoch) = try self.withASecondChangeOfferedBeforeTheFirstIsAnswered()
+        XCTAssertTrue(self.server.release(MlsConfirmationTests.sendCommit, with: .result(Api.mls.CommitResult(accepted: true, epoch: Int64(epoch)))))
+        Thread.sleep(forTimeInterval: MlsConfirmationTests.silence)
+        XCTAssertEqual(try self.savedEpoch(groupId), epoch, "applied a change the server has not answered about")
+
+        XCTAssertTrue(self.server.release(MlsConfirmationTests.sendCommit, with: .result(Api.mls.CommitResult(accepted: true, epoch: Int64(epoch) + 1))))
+        self.fixture.eventually {
+            (try? self.savedEpoch(groupId)) == epoch + 1
+        }
+    }
+
     /// Hands a state in while a transaction holds the disk, lets that transaction do `meanwhile`, and answers what
     /// the hand-in was told.
     private func handedInWhile(_ meanwhile: @escaping (Transaction, MlsIdentity) -> Void) throws -> Bool? {
