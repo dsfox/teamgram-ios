@@ -78,6 +78,12 @@ public final class MlsRuntime {
     /// would be worse than slow: each one would replace the last, and the other
     /// side would hold a group nobody talks in.
     private var starting: Set<Int64> = []
+    /// Whose change was the last one staged in each group. The core holds one
+    /// staged commit and does not say whose, and two comparisons of one chat
+    /// run side by side here, so the answer to the first change would settle
+    /// the second (#382). Android makes them one at a time instead
+    /// (`changing` in MlsRuntime.java). Read and written inside `withState`.
+    var staged: [Data: MlsStagedChange] = [:]
     private var network: Network?
     /// Which group belongs to which peer, held in memory.
     ///

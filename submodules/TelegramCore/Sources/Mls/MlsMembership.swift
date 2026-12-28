@@ -85,6 +85,10 @@ private enum MembershipChange {
     }
 }
 
+/// One change this phone has staged, told from any other by identity.
+final class MlsStagedChange {
+}
+
 /// How long to wait before looking again, in seconds.
 ///
 /// The gap being waited out is the server's own: it moves the epoch and then
@@ -161,33 +165,39 @@ private func offer(
     // that still holds what it staged. withState does the writing, and the
     // offer below waits for it.
     let landed = Promise<Bool>()
+    let mine = MlsStagedChange()
     let built: (commit: Data, welcome: Data?, epoch: Int64)?? = runtime.withState(landed: landed) { identity in
         guard let group = try MlsGroup.load(identity: identity, id: groupId) else {
             return nil
         }
         let epoch = Int64(group.epoch)
+        let commit: Data
+        var welcome: Data?
         switch change {
         case let .letIn(_, keyPackages):
             let invitation = try group.addMembers(identity: identity, keyPackages: keyPackages)
-            return (commit: invitation.commit, welcome: invitation.welcome, epoch: epoch)
+            commit = invitation.commit
+            welcome = invitation.welcome
         case let .putOut(leaving):
             let prefixes = leaving.map { Data("\($0.id._internalGetInt64Value())/".utf8) }
-            guard let commit = try group.removeMembers(identity: identity, namePrefixes: prefixes) else {
+            guard let removal = try group.removeMembers(identity: identity, namePrefixes: prefixes) else {
                 // Nobody matched, which is not a failure: two people removing
                 // the same person at once is ordinary, and the second is
                 // looking at a group that already looks the way they wanted.
                 return nil
             }
-            return (commit: commit, welcome: nil, epoch: epoch)
+            commit = removal
         case let .drop(leaves, _):
             // The full name of a leaf, which is a prefix of exactly one of
             // them - so the same call answers "this one phone" as well as it
             // answers "this person".
-            guard let commit = try group.removeMembers(identity: identity, namePrefixes: leaves) else {
+            guard let removal = try group.removeMembers(identity: identity, namePrefixes: leaves) else {
                 return nil
             }
-            return (commit: commit, welcome: nil, epoch: epoch)
+            commit = removal
         }
+        runtime.staged[groupId] = mine
+        return (commit: commit, welcome: welcome, epoch: epoch)
     }
 
     guard let built = built else {
@@ -262,6 +272,9 @@ private func offer(
     let letGo: () -> Void = {
         if !decided.swap(true) {
             let _ = runtime.withState { identity -> Void in
+                guard runtime.staged[groupId] === mine else {
+                    return
+                }
                 try MlsGroup.load(identity: identity, id: groupId)?.abandonCommit(identity: identity)
             }
         }
@@ -298,6 +311,13 @@ private func offer(
         let settled: Bool? = runtime.withState { identity in
             guard let group = try MlsGroup.load(identity: identity, id: groupId) else {
                 return false
+            }
+            // The copy from the box may have come first, and another change be
+            // staged on top of it by now. This answer is not about that one:
+            // let go of, it could no longer be applied once it was taken, and
+            // applied, it would move this phone where the group may never go.
+            guard runtime.staged[groupId] === mine else {
+                return true
             }
             if result.accepted {
                 try group.acceptCommit(identity: identity)
